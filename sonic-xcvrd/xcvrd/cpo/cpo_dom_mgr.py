@@ -64,12 +64,19 @@ class CpoDomInfoUpdateTask(DomInfoUpdateTask):
         }
 
     def _read_banked_elsfp_data(self, elsfp_api):
-        """Read the lane-scope (banked) ELSFP diagnostic data, grouped by category."""
+        """Read the lane-scope (banked) ELSFP diagnostic data, grouped by category.
+
+        The lane fault and warning flags are clear-on-read and also decide which
+        lane fault and warning codes the status reports, so they are read once
+        and the same snapshot is handed to the status read. If the flag read
+        fails, the status reports the codes as they are.
+        """
+        status_flags = elsfp_api.get_banked_elsfp_status_flags()
         return {
             'dom': elsfp_api.get_banked_elsfp_dom_real_value(),
             'dom_flags': elsfp_api.get_banked_elsfp_dom_flags(),
-            'status': elsfp_api.get_banked_elsfp_status(),
-            'status_flags': elsfp_api.get_banked_elsfp_status_flags(),
+            'status': elsfp_api.get_banked_elsfp_status(status_flags=status_flags),
+            'status_flags': status_flags,
         }
 
     def _merge_banked_and_non_banked(self, logical_port_name, log_context, non_banked, banked):
