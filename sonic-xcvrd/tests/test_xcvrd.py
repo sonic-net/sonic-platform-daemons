@@ -6609,7 +6609,8 @@ class TestXcvrdScript(object):
 
     @patch('xcvrd.xcvrd.platform_chassis')
     @patch('xcvrd.xcvrd.platform_sfputil')
-    def test_wrapper_get_transceiver_info(self, mock_sfputil, mock_chassis):
+    def test_wrapper_get_transceiver_info(self, mock_sfputil, mock_chassis, monkeypatch):
+        monkeypatch.setattr(common, "platform_chassis", mock_chassis)
         # A pluggable port: the CPO lookup tried first finds nothing there.
         mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
@@ -6622,15 +6623,19 @@ class TestXcvrdScript(object):
         assert not _wrapper_get_transceiver_info(1)
 
         mock_chassis.get_sfp = MagicMock(side_effect=NotImplementedError)
-        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=True)
-
-        assert _wrapper_get_transceiver_info(1)
-
-        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=False)
-        assert not _wrapper_get_transceiver_info(1)
+        assert _wrapper_get_transceiver_info(1) is None
+        mock_sfputil.get_transceiver_info_dict.assert_not_called()
 
         mock_chassis.get_sfp = MagicMock(side_effect=Exception)
         assert not _wrapper_get_transceiver_info(1)
+
+        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=True)
+        with patch('xcvrd.xcvrd.platform_chassis', None):
+            assert _wrapper_get_transceiver_info(1)
+
+        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=False)
+        with patch('xcvrd.xcvrd.platform_chassis', None):
+            assert not _wrapper_get_transceiver_info(1)
 
     @pytest.mark.parametrize("mock_sfp, expected", [
         (MagicMock(is_transceiver_vdm_supported=MagicMock(side_effect=NotImplementedError)), False),
@@ -6870,7 +6875,8 @@ class TestXcvrdScript(object):
         assert task._get_port_change_event(0) == (True, 1, None)
 
     @patch('xcvrd.xcvrd.platform_chassis')
-    def test_wrapper_get_sfp_type(self, mock_chassis):
+    def test_wrapper_get_sfp_type(self, mock_chassis, monkeypatch):
+        monkeypatch.setattr(common, "platform_chassis", mock_chassis)
         # A pluggable port: the CPO lookup tried first finds nothing there.
         mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
