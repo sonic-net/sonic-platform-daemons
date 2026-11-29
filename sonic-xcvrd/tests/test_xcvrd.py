@@ -4613,6 +4613,21 @@ class TestXcvrdScript(object):
         assert int_tbl.get.call_count == 0
         assert int_tbl.set.call_count == 0
 
+        # Case: the xcvr api does not have the method at all, it is skipped silently
+        task.post_port_info_after_power_up_to_db(MagicMock(spec=['get_transceiver_info']), lport)
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+        task.log_error.assert_not_called()
+
+        # Case: the xcvr fails to report the fields, a warning is logged and the table is not touched
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value=None)
+        with patch('xcvrd.cmis.cmis_manager_task.helper_logger') as mock_logger:
+            task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert mock_logger.log_warning.call_count == 1
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+        task.log_error.assert_not_called()
+
     def test_CmisManagerTask_post_port_info_after_power_up_to_db_error_cases(self):
         task = CmisManagerTask(DEFAULT_NAMESPACE, PortMapping(), {1: MagicMock()}, threading.Event())
         lport = "Ethernet0"

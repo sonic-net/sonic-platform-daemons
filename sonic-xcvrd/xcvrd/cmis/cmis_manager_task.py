@@ -893,9 +893,15 @@ class CmisManagerTask(threading.Thread):
         module concurrently. Errors are logged and never fail the CMIS state machine.
         """
         try:
+            read_info = getattr(api, 'get_transceiver_info_after_power_up', None)
+            if read_info is None:
+                return
             try:
-                info = api.get_transceiver_info_after_power_up()
+                info = read_info()
             except NotImplementedError:
+                return
+            if info is None:
+                helper_logger.log_warning("{}: failed to read the TRANSCEIVER_INFO fields after power up".format(lport))
                 return
             if not info:
                 return
