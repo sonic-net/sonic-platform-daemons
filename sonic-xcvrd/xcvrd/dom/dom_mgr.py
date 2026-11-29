@@ -79,6 +79,12 @@ class DomInfoUpdateBase(threading.Thread):
     def create_dom_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
         return DOMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
 
+    def create_vdm_utils(self, port_obj_dict, logger):
+        return VDMUtils(port_obj_dict, logger)
+
+    def create_vdm_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
+        return VDMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
+
     def get_dom_polling_from_config_db(self, lport):
         """
             Returns the value of dom_polling field from PORT table in CONFIG_DB
@@ -197,8 +203,8 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
         self.xcvrd_utils = XCVRDUtils(self.port_obj_dict, self.helper_logger)
         self.dom_db_utils = self.create_dom_db_utils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.db_utils = self.dom_db_utils
-        self.vdm_utils = VDMUtils(self.port_obj_dict, self.helper_logger)
-        self.vdm_db_utils = VDMDBUtils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
+        self.vdm_utils = self.create_vdm_utils(self.port_obj_dict, self.helper_logger)
+        self.vdm_db_utils = self.create_vdm_db_utils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.status_db_utils = StatusDBUtils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.dom_update_interval = self.DEFAULT_DOM_INFO_UPDATE_PERIOD_SECS
         if dom_update_interval is not None:

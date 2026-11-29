@@ -4,6 +4,7 @@ try:
     from ..dom.utilities.db.utils import DBUtils
     from ..dom.utilities.dom_sensor.beautify import DOMBeautifyMixin
     from ..dom.utilities.vdm.db_utils import VDMDBUtils
+    from ..dom.utilities.vdm.utils import VDMUtils
 except ImportError as e:
     raise ImportError(str(e) + " - required module not found")
 
@@ -44,6 +45,21 @@ class CPODOMDBUtils(DOMBeautifyMixin, DBUtils):
                                                     beautify_func=self._beautify_dom_info_dict)
 
 
+class CPOVDMUtils(VDMUtils):
+    """
+    VDM utilities for CPO ports. A CPO port object does not have the VDM methods
+    of SfpOptoeBase, so the VDM of a port is read through its xcvr api, the
+    bank-bound OE api.
+    """
+
+    def _get_vdm_obj(self, physical_port):
+        try:
+            return self.sfp_obj_dict[physical_port].get_xcvr_api()
+        except ValueError:
+            # Raised for an unknown OE ID, which the CPO DOM loop already logs
+            return None
+
+
 class CPOVDMDBUtils(VDMDBUtils):
     """
     This class provides utility functions for managing DB operations
@@ -53,3 +69,6 @@ class CPOVDMDBUtils(VDMDBUtils):
     lanes and read through each port's bank-bound OE API, so it is published to
     the standard TRANSCEIVER_VDM_* tables of the bank's first logical port.
     """
+
+    def create_vdm_utils(self, port_obj_dict, logger) -> CPOVDMUtils:
+        return CPOVDMUtils(port_obj_dict, logger)

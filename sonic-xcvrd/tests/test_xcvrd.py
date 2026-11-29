@@ -6640,7 +6640,8 @@ class TestXcvrdScript(object):
     @pytest.mark.parametrize("mock_sfp, expected", [
         (MagicMock(is_transceiver_vdm_supported=MagicMock(side_effect=NotImplementedError)), False),
         (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=False)), False),
-        (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=True)), True)
+        (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=True)), True),
+        (MagicMock(spec=['get_xcvr_api']), False)
     ])
     def test_wrapper_is_transceiver_vdm_supported(self, mock_sfp, expected):
         mock_sfp_obj_dict = {1: mock_sfp}

@@ -7,7 +7,7 @@ try:
     from ..dom.dom_mgr import DomInfoUpdateTask, DomThermalInfoUpdateTask, PORT_UPDATE_EVENT_SELECT_TIMEOUT_FAST_MSECS
     from ..xcvrd_utilities import common
     from ..xcvrd_utilities import port_event_helper
-    from .db_utils import CPODOMDBUtils
+    from .db_utils import CPODOMDBUtils, CPOVDMDBUtils, CPOVDMUtils
     from .xcvr_table_helper import CpoXcvrTableHelper
 except ImportError as e:
     raise ImportError(str(e) + " - required module not found")
@@ -26,6 +26,13 @@ class CpoDomInfoUpdateTask(DomInfoUpdateTask):
     def create_dom_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper,
                             task_stopping_event, logger) -> CPODOMDBUtils:
         return CPODOMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
+
+    def create_vdm_utils(self, port_obj_dict, logger) -> CPOVDMUtils:
+        return CPOVDMUtils(port_obj_dict, logger)
+
+    def create_vdm_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper,
+                            task_stopping_event, logger) -> CPOVDMDBUtils:
+        return CPOVDMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
 
     def _read_non_banked_oe_data(self, oe_api):
         """Read the module-scope (non-banked) OE diagnostic data, grouped by category."""

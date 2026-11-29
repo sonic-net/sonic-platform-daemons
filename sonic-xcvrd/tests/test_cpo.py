@@ -14,7 +14,8 @@ from xcvrd.cpo import cpo_state_task
 from xcvrd.cpo.cpo_manager_task import CpoManagerTask
 from xcvrd.cpo.cpo_state_task import CpoStateUpdateTask
 from xcvrd.cpo.cpo_dom_mgr import CpoDomInfoUpdateTask, CpoDomThermalInfoUpdateTask
-from xcvrd.cpo.db_utils import CPOVDMDBUtils
+from xcvrd.cpo.db_utils import CPOVDMDBUtils, CPOVDMUtils
+from xcvrd.xcvrd_utilities.utils import XCVRDUtils
 from xcvrd.xcvrd import PHYSICAL_PORT_NOT_EXIST, SFP_EEPROM_NOT_READY
 from xcvrd.xcvrd_utilities import common, sfp_status_helper
 from xcvrd.xcvrd_utilities.port_event_helper import PortChangeEvent, PortMapping
@@ -773,6 +774,14 @@ class TestCpoDomInfoUpdateTask:
         task.vdm_db_utils = MagicMock()
         return task
 
+    def test_vdm_is_read_through_the_xcvr_api(self):
+        with self.mocked_db_tables():
+            task = CpoDomInfoUpdateTask(DEFAULT_NAMESPACE, self.make_port_mapping(), self.make_devices(),
+                                        threading.Event(), True)
+        assert isinstance(task.vdm_utils, CPOVDMUtils)
+        assert isinstance(task.vdm_db_utils, CPOVDMDBUtils)
+        assert isinstance(task.vdm_db_utils.vdm_utils, CPOVDMUtils)
+
     def enable_vdm(self, task):
         """VDM supported without statistic observables; each port's basic values
         are tagged with its physical port so the publishing port is visible."""
@@ -1256,3 +1265,49 @@ class TestCpoDomThermalInfoUpdateTask:
         assert published[('Ethernet0', els_temperature_tbl)] == {'temperature': 21.0}
         assert published[('Ethernet8', els_temperature_tbl)] == {'temperature': 21.0}
         assert published[('Ethernet16', els_temperature_tbl)] == {'temperature': 21.0}
+
+
+class TestCPOVDMUtils:
+    def make_port(self, api):
+        # A CpoBase port object has get_xcvr_api() but none of the SfpOptoeBase VDM methods
+        port = MagicMock(spec=['get_xcvr_api'])
+        port.get_xcvr_api.return_value = api
+        return port
+
+    @patch('xcvrd.dom.utilities.vdm.utils.time.sleep', MagicMock())
+    def test_vdm_is_read_through_the_xcvr_api(self):
+        api = MagicMock()
+        api.get_transceiver_vdm_real_value_basic.return_value = {'laser_temperature_media1': 50.0}
+        api.get_transceiver_vdm_thresholds.return_value = {'laser_temperature_media1_halarm': 80.0}
+        api.get_transceiver_vdm_flags.return_value = {'laser_temperature_media1_halarm_flag': False}
+        vdm_utils = CPOVDMUtils({1: self.make_port(api)}, MagicMock())
+
+        assert vdm_utils.is_transceiver_vdm_supported(1)
+        assert vdm_utils.get_vdm_real_values_basic(1) == {'laser_temperature_media1': 50.0}
+        assert vdm_utils.get_vdm_thresholds(1) == {'laser_temperature_media1_halarm': 80.0}
+        assert vdm_utils.get_vdm_flags(1) == {'laser_temperature_media1_halarm_flag': False}
+        assert vdm_utils._freeze_vdm_stats_and_confirm(1)
+        assert vdm_utils._unfreeze_vdm_stats_and_confirm(1)
+        api.freeze_vdm_stats.assert_called_once()
+        api.unfreeze_vdm_stats.assert_called_once()
+
+    @pytest.mark.parametrize('get_api', [MagicMock(return_value=None), MagicMock(side_effect=ValueError)])
+    def test_port_without_xcvr_api_is_skipped(self, get_api):
+        port = self.make_port(None)
+        port.get_xcvr_api = get_api
+        vdm_utils = CPOVDMUtils({1: port}, MagicMock())
+
+        assert not vdm_utils.is_transceiver_vdm_supported(1)
+        assert not vdm_utils.is_vdm_statistic_supported(1)
+        assert vdm_utils.get_vdm_real_values_basic(1) == {}
+        assert vdm_utils.get_vdm_real_values_statistic(1) == {}
+        assert vdm_utils.get_vdm_thresholds(1) == {}
+        assert vdm_utils.get_vdm_flags(1) == {}
+        assert not vdm_utils._freeze_vdm_stats_and_confirm(1)
+        assert not vdm_utils._unfreeze_vdm_stats_and_confirm(1)
+        assert XCVRDUtils({1: port}, MagicMock()).is_transceiver_flat_memory(1)
+
+    def test_vdm_db_utils_reads_through_the_xcvr_api(self):
+        vdm_db_utils = CPOVDMDBUtils({1: self.make_port(MagicMock())}, PortMapping(), MagicMock(),
+                                     threading.Event(), MagicMock())
+        assert isinstance(vdm_db_utils.vdm_utils, CPOVDMUtils)
