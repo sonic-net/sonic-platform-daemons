@@ -1607,6 +1607,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-chassisd-rs"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "log",
+ "platform-api",
+ "platform-provider",
+ "pmon-common",
+ "serde_json",
+ "swss-common",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "sonic-pcied-rs"
 version = "1.0.0"
 dependencies = [
