@@ -64,6 +64,7 @@ PSU_INFO_POWER_CRITICAL_THRESHOLD = 'power_critical_threshold'
 PSU_INFO_FRU_FIELD = 'is_replaceable'
 PSU_INFO_IN_VOLTAGE_FIELD = 'input_voltage'
 PSU_INFO_IN_CURRENT_FIELD = 'input_current'
+PSU_INFO_IN_POWER_FIELD = 'input_power'
 PSU_INFO_POWER_MAX_FIELD = 'max_power'
 PSU_INFO_TIMESTAMP_FIELD = 'timestamp'
 
@@ -775,6 +776,7 @@ class DaemonPsud(daemon_base.DaemonBase):
         is_replaceable = try_get(entity.is_replaceable, False)
         in_voltage = NOT_AVAILABLE
         in_current = NOT_AVAILABLE
+        in_power = NOT_AVAILABLE
         max_power = NOT_AVAILABLE
         if presence:
             voltage = try_get(entity.get_voltage, NOT_AVAILABLE)
@@ -786,6 +788,7 @@ class DaemonPsud(daemon_base.DaemonBase):
             power = try_get(entity.get_power, NOT_AVAILABLE)
             in_current = try_get(entity.get_input_current, NOT_AVAILABLE)
             in_voltage = try_get(entity.get_input_voltage, NOT_AVAILABLE)
+            in_power = try_get(lambda: entity.get_input_power(), NOT_AVAILABLE)
             max_power = try_get(entity.get_maximum_supplied_power, NOT_AVAILABLE)
 
         if name not in self.psu_status_dict:
@@ -896,6 +899,7 @@ class DaemonPsud(daemon_base.DaemonBase):
              (PSU_INFO_FRU_FIELD, str(is_replaceable)),
              (PSU_INFO_IN_CURRENT_FIELD, str(in_current)),
              (PSU_INFO_IN_VOLTAGE_FIELD, str(in_voltage)),
+             (PSU_INFO_IN_POWER_FIELD, str(in_power)),
              (PSU_INFO_POWER_MAX_FIELD, str(max_power)),
              (PSU_INFO_PRESENCE_FIELD, 'true' if presence else 'false'),
              (PSU_INFO_STATUS_FIELD, 'true' if power_good else 'false'),

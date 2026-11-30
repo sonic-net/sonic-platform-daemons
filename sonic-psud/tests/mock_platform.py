@@ -405,3 +405,6 @@ class MockPsu(psu_base.PsuBase):
 
     def get_input_voltage(self):
         return self._in_voltage
+
+    def get_input_power(self):
+        return 158.5

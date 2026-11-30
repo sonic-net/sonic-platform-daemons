@@ -181,7 +181,7 @@ class TestDaemonPsud(object):
     _FIXED_PSU_TS = 1234567890.0
 
     def _construct_expected_fvp(self, power=100.0, power_warning_suppress_threshold='N/A', power_critical_threshold='N/A', power_overload=False,
-                                timestamp=None):
+                                timestamp=None, input_power='158.5'):
         if timestamp is None:
             timestamp = self._FIXED_PSU_TS
         expected_fvp = psud.swsscommon.FieldValuePairs(
@@ -201,6 +201,7 @@ class TestDaemonPsud(object):
              (psud.PSU_INFO_FRU_FIELD, 'True'),
              (psud.PSU_INFO_IN_VOLTAGE_FIELD, '220.25'),
              (psud.PSU_INFO_IN_CURRENT_FIELD, '0.72'),
+             (psud.PSU_INFO_IN_POWER_FIELD, input_power),
              (psud.PSU_INFO_POWER_MAX_FIELD, 'N/A'),
              (psud.PSU_INFO_PRESENCE_FIELD, 'true'),
              (psud.PSU_INFO_STATUS_FIELD, 'true'),
@@ -230,6 +231,10 @@ class TestDaemonPsud(object):
         daemon_psud._update_single_psu_data(psu1)
         daemon_psud.psu_tbl.set.assert_called_with('PSU 1', expected_fvp)
         assert not daemon_psud.psu_status_dict['PSU 1'].check_psu_power_threshold
+
+        psu1.get_input_power = mock.MagicMock(side_effect=NotImplementedError)
+        daemon_psud._update_single_psu_data(psu1)
+        daemon_psud.psu_tbl.set.assert_called_with('PSU 1', self._construct_expected_fvp(input_power='N/A'))
 
     @mock.patch('psud.datetime')
     @mock.patch('psud.daemon_base.db_connect', mock.MagicMock())
