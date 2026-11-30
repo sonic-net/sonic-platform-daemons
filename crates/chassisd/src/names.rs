@@ -48,6 +48,7 @@ pub const SERIAL_FIELD: &str = "serial";
 pub const PRESENCE_FIELD: &str = "presence";
 pub const MODEL_FIELD: &str = "model";
 pub const REPLACEABLE_FIELD: &str = "is_replaceable";
+pub const SHUTDOWN_ALLOWED_FIELD: &str = "shutdown_allowed";
 pub const HOSTNAME_FIELD: &str = "hostname";
 
 pub const ASIC_PREFIX: &str = "asic";

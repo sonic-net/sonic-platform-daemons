@@ -18,8 +18,8 @@ resolver = "2"
 # sonic-swss and sonic-dash-ha take swss-common; Cargo.lock pins the commits.
 # sonic-buildimage builds against its own submodules instead (debian/rules).
 [workspace.dependencies]
-platform-api      = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "71e8d866494d1eae5d5310963301356c7bccc185" }
-platform-provider = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "71e8d866494d1eae5d5310963301356c7bccc185" }
+platform-api      = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "c3830024992bdb7961c4f7ed6c26177f2ca335d9" }
+platform-provider = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "c3830024992bdb7961c4f7ed6c26177f2ca335d9" }
 swss-common       = { git = "https://github.com/sonic-net/sonic-swss-common.git", rev = "35b4509b672608f78b2777af52a798176fd3189b" }
 
 # Profiles only take effect at the workspace root; cargo ignores them in a
