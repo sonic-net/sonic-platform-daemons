@@ -2883,6 +2883,9 @@ class TestXcvrdScript(object):
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.is_alive', MagicMock(return_value=False))
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.join', MagicMock())
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.start', MagicMock())
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.is_alive', MagicMock(return_value=False))
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.join', MagicMock())
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.start', MagicMock())
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.is_alive', MagicMock(return_value=False))
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.join', MagicMock())
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.start', MagicMock())
@@ -2899,12 +2902,13 @@ class TestXcvrdScript(object):
         # init() is mocked out, so populate the port dicts it would normally build
         xcvrd.sfp_obj_dict = {1: MagicMock()}
         xcvrd.cpo_obj_dict = {2: MagicMock()}
+        xcvrd.dom_temperature_poll_interval = 10
         xcvrd.run()
 
         # A mix of pluggable and CPO ports must yield both sets of tasks
         names = [thread.name for thread in xcvrd.threads]
-        for expected in ('CmisManagerTask', 'DomInfoUpdateTask', 'SfpStateUpdateTask',
-                         'CpoManagerTask', 'CpoDomInfoUpdateTask', 'CpoStateUpdateTask'):
+        for expected in ('CmisManagerTask', 'DomInfoUpdateTask', 'DomThermalInfoUpdateTask', 'SfpStateUpdateTask',
+                         'CpoManagerTask', 'CpoDomInfoUpdateTask', 'CpoDomThermalInfoUpdateTask', 'CpoStateUpdateTask'):
             assert expected in names
 
         # Each task covers only its own kind of port
