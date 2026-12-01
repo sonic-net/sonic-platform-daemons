@@ -419,10 +419,7 @@ class CpoDomThermalInfoUpdateTask(DomThermalInfoUpdateTask):
 
             # Publish to the first subport's logical interface, matching the
             # existing DomThermalInfoUpdateTask convention for breakout groups.
-            # A None value here means the read failed: skip publishing so the last
-            # good value is kept, and retry on the next polling period.
-            if temperature_cache[device_key] is not None:
-                self.dom_db_utils.post_diagnostic_values_from_dict_to_db(
-                    logical_port_name, temperature_tbl, {'temperature': temperature_cache[device_key]})
+            self.dom_db_utils.post_diagnostic_values_from_dict_to_db(
+                logical_port_name, temperature_tbl, {'temperature': temperature_cache[device_key]})
         except (KeyError, TypeError) as e:
             self.log_warning("Got exception {} while processing {} temperature for port {}, ignored".format(repr(e), device_name, logical_port_name))

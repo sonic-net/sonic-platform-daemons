@@ -1201,9 +1201,7 @@ class TestCpoDomThermalInfoUpdateTask:
         temperature_tbl = task.xcvr_table_helper.get_dom_temperature_tbl(0)
         assert published[('Ethernet8', temperature_tbl)] == {'temperature': 42.0}
 
-    def test_none_temperature_read_is_skipped(self):
-        # A None reading means the read failed: the table is left untouched so
-        # the last good value survives, and the read is retried next period
+    def test_none_temperature_read_is_published(self):
         devices = self.make_devices()
         devices[1].oe.get_api.return_value.get_module_temperature.return_value = None
         task = self.make_task(devices)
@@ -1212,10 +1210,8 @@ class TestCpoDomThermalInfoUpdateTask:
         temperature_tbl = task.xcvr_table_helper.get_dom_temperature_tbl(0)
         els_temperature_tbl = task.xcvr_table_helper.get_els_dom_temperature_tbl(0)
 
-        # OE1's failed snapshot suppresses the OE table for both its member
-        # ports without re-reading through the sibling pport
-        assert ('Ethernet0', temperature_tbl) not in published
-        assert ('Ethernet8', temperature_tbl) not in published
+        assert published[('Ethernet0', temperature_tbl)] == {'temperature': None}
+        assert published[('Ethernet8', temperature_tbl)] == {'temperature': None}
         devices[2].oe.get_api.return_value.get_module_temperature.assert_not_called()
 
         # The other device tables still publish normally
