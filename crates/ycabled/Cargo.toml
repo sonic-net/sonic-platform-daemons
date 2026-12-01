@@ -23,7 +23,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 prost = "0.13"
 pyo3 = "0.30"
-rand = "0.8"
+rand = "0.10"
 redis = { version = "0.27", default-features = false, features = ["aio", "tokio-comp", "connection-manager"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
