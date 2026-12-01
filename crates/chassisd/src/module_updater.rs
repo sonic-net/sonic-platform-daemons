@@ -153,7 +153,7 @@ impl ModuleUpdater {
                 (MODEL_FIELD, model.clone()),
                 (
                     SHUTDOWN_ALLOWED_FIELD,
-                    fmt::bool(m.shutdown_allowed.unwrap_or(true)),
+                    m.shutdown_allowed.as_deref().unwrap_or("True").to_owned(),
                 ),
             ];
             tables

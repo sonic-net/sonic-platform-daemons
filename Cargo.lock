@@ -1103,12 +1103,12 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "platform-api"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=c3830024992bdb7961c4f7ed6c26177f2ca335d9#c3830024992bdb7961c4f7ed6c26177f2ca335d9"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 
 [[package]]
 name = "platform-provider"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=c3830024992bdb7961c4f7ed6c26177f2ca335d9#c3830024992bdb7961c4f7ed6c26177f2ca335d9"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 dependencies = [
  "platform-api",
  "platform-pyo3",
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "platform-pyo3"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=c3830024992bdb7961c4f7ed6c26177f2ca335d9#c3830024992bdb7961c4f7ed6c26177f2ca335d9"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 dependencies = [
  "libc",
  "platform-api",

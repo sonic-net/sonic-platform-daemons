@@ -201,7 +201,7 @@ impl DpuUpdater {
                 (SERIAL_FIELD, fmt::opt_str(&m.serial)),
                 (
                     SHUTDOWN_ALLOWED_FIELD,
-                    fmt::bool(m.shutdown_allowed.unwrap_or(true)),
+                    m.shutdown_allowed.as_deref().unwrap_or("True").to_owned(),
                 ),
             ];
             tables

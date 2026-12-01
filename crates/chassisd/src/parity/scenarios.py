@@ -238,6 +238,20 @@ def smartswitch_shutdown_permissions():
     return (lambda: smartswitch_chassis(shutdown_permissions(dpus()))), [('pass',)], 'smartswitch'
 
 
+def vendor_shutdown_permissions(modules):
+    for module, value in zip(modules, ('N/A', 'False', 1, 0)):
+        module.shutdown_allowed = value
+    return modules
+
+
+def modular_vendor_shutdown_permissions():
+    return (lambda: chassis(SUPERVISOR_SLOT, vendor_shutdown_permissions(cards()))), [('pass',)], 'chassis'
+
+
+def smartswitch_vendor_shutdown_permissions():
+    return (lambda: smartswitch_chassis(vendor_shutdown_permissions(dpus()))), [('pass',)], 'smartswitch'
+
+
 def modular_unanswered_getters():
     """A card whose get_oper_status() answers None, one whose get_oper_status()
     raises NotImplementedError, and a fabric card whose get_slot() raises it:
@@ -260,6 +274,7 @@ def card_in(cs, name):
 
 SCENARIOS = [modular_unanswered_getters, smartswitch_missing_oper_status, smartswitch_unsupported_oper_status,
              modular_shutdown_permissions, smartswitch_shutdown_permissions,
+             modular_vendor_shutdown_permissions, smartswitch_vendor_shutdown_permissions,
              supervisor, line_card, line_card_without_hostname,
              line_card_shutdown_keeps_peer_asics, config_events,
              midplane_down_at_start, smartswitch_midplane, smartswitch_reboot_causes]
