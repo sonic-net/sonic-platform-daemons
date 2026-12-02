@@ -1221,12 +1221,13 @@ class TestUnexpectedOnlineDpu:
 
         with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
              patch.object(updater, 'get_module_admin_status', return_value='down') as mock_admin_status, \
+             patch.object(module, 'get_module_state_transition', return_value=False) as mock_transition, \
              patch.object(updater, 'log_warning') as mock_log:
             updater.update_dpu_recovery_state()
             mock_log.assert_called_once()
 
             if planned_transition:
-                module.set_module_state_transition("DPU0", "shutdown")
+                mock_transition.return_value = True
                 updater.module_table.hset("DPU0", "transition_type", "shutdown")
 
             if clear_with == 'admin_up':
@@ -1237,7 +1238,7 @@ class TestUnexpectedOnlineDpu:
             assert mock_log.call_count == 1
 
             if planned_transition:
-                module.clear_module_state_transition("DPU0")
+                mock_transition.return_value = False
 
             mock_admin_status.return_value = 'down'
             updater.module_table.hset("DPU0", "oper_status", ModuleBase.MODULE_STATUS_ONLINE)
@@ -1252,16 +1253,16 @@ class TestUnexpectedOnlineDpu:
         updater.module_db_update()
         set_dpu_states(updater, "DPU0")
         module = chassis.module_list[0]
-        module.set_module_state_transition("DPU0", "shutdown")
         updater.module_table.hset("DPU0", "transition_type", "shutdown")
 
         with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
              patch.object(updater, 'get_module_admin_status', return_value=admin_status), \
+             patch.object(module, 'get_module_state_transition', return_value=True) as mock_transition, \
              patch.object(updater, 'log_warning') as mock_log:
             updater.update_dpu_recovery_state()
             mock_log.assert_not_called()
 
-            module.clear_module_state_transition("DPU0")
+            mock_transition.return_value = False
             updater.update_dpu_recovery_state()
             mock_log.assert_called_once()
 
@@ -1275,16 +1276,17 @@ class TestUnexpectedOnlineDpu:
 
         with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
              patch.object(updater, 'get_module_admin_status', return_value=admin_status), \
+             patch.object(module, 'get_module_state_transition', return_value=False) as mock_transition, \
              patch.object(updater, 'log_warning') as mock_log:
             updater.update_dpu_recovery_state()
             mock_log.assert_called_once()
 
-            module.set_module_state_transition("DPU0", "shutdown")
+            mock_transition.return_value = True
             updater.module_table.hset("DPU0", "transition_type", "shutdown")
             updater.update_dpu_recovery_state()
             mock_log.assert_called_once()
 
-            module.clear_module_state_transition("DPU0")
+            mock_transition.return_value = False
             updater.update_dpu_recovery_state()
             mock_log.assert_called_once()
 
