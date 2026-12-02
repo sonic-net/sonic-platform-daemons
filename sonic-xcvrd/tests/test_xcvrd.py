@@ -1989,6 +1989,32 @@ class TestXcvrdScript(object):
             media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
         mock_key.assert_called()  # entered the normal publish path; the warm-upgrade guard did not short-circuit
 
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    def test_notify_media_setting_skips_when_already_notified(self, mock_unavail, mock_key):
+        # Idempotency: when APPL_DB already holds a terminal value, is_si_settings_update_required()
+        # is False and notify_media_setting re-publishes nothing (keeps a warm restart hitless).
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = False
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_unavail.assert_not_called()
+        mock_key.assert_not_called()  # never reached the publish path
+
+    def test_is_si_settings_update_required_value_awareness(self):
+        # Publish only when APPL_DB has no terminal value: absent or DEFAULT -> True (publish);
+        # NOTIFIED / UNAVAIL -> False (already notified, skip).
+        helper = MagicMock()
+        port_mapping = MagicMock()
+        for val, expected in [(None, True),
+                              (SI_SETTINGS_DEFAULT_VALUE, True),
+                              (SI_SETTINGS_NOTIFIED_VALUE, False),
+                              (SI_SETTINGS_UNAVAIL_VALUE, False)]:
+            helper.get_si_settings_notification.return_value = val
+            assert XcvrTableHelper.is_si_settings_update_required(
+                helper, 'Ethernet0', port_mapping) is expected
+
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
     @patch('xcvrd.xcvrd.XcvrTableHelper.get_cfg_port_tbl', MagicMock())
