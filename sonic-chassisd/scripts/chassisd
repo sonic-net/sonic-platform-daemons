@@ -1563,6 +1563,21 @@ class SmartSwitchModuleUpdater(ModuleUpdater):
 
         all_up = (states.mp_state == 'up' and states.cp_state == 'up' and states.dp_state == 'up')
 
+        unexpected_online = (
+            admin_status != 'up'
+            and oper_status == str(ModuleBase.MODULE_STATUS_ONLINE)
+            and not self._is_planned_transition_in_progress(name, module_index)
+        )
+        if unexpected_online:
+            if not recovery.get('unexpected_online_warned'):
+                configured_status = 'missing' if admin_status == ModuleBase.MODULE_STATUS_EMPTY else admin_status
+                self.log_warning(
+                    "Unexpected: Module {} is Online with admin_status={}; expected Offline".format(
+                        name, configured_status))
+                recovery['unexpected_online_warned'] = True
+        else:
+            recovery.pop('unexpected_online_warned', None)
+
         # DPU is not administratively up — no automatic recovery; just
         # reflect the offline state and wait for `module startup`.
         # This check must precede the Unrecoverable check so that an

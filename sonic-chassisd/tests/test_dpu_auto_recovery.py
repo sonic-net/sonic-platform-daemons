@@ -1160,6 +1160,103 @@ class TestAdminDownOffline:
         assert updater.dpu_recovery_state["DPU0"]['state'] == DPU_STATE_BOOTING
 
 
+class TestUnexpectedOnlineDpu:
+    @pytest.mark.parametrize("auto_recovery_enabled", [False, True])
+    def test_disabled_and_unconfigured_dpus_warn_once_without_power_changes(self, auto_recovery_enabled):
+        chassis = create_chassis_with_dpus(2)
+        updater = create_updater(chassis)
+        updater.module_db_update()
+        for module in chassis.module_list:
+            set_dpu_states(updater, module.get_name())
+            module.set_admin_state = MagicMock()
+            module.set_admin_state_gracefully = MagicMock()
+
+        config_table = MagicMock()
+        config_table.get.side_effect = lambda name: [True, (('admin_status', 'down'),)] if name == "DPU0" else None
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=auto_recovery_enabled), \
+             patch("chassisd.swsscommon.Table", return_value=config_table), \
+             patch.object(updater, 'log_warning') as mock_log:
+            updater.update_dpu_recovery_state()
+            assert [call.args[0] for call in mock_log.call_args_list] == [
+                "Unexpected: Module DPU0 is Online with admin_status=down; expected Offline",
+                "Unexpected: Module DPU1 is Online with admin_status=missing; expected Offline",
+            ]
+            for _ in range(2):
+                updater.update_dpu_recovery_state()
+
+        assert mock_log.call_count == 2
+        for module in chassis.module_list:
+            module.set_admin_state.assert_not_called()
+            module.set_admin_state_gracefully.assert_not_called()
+            assert updater.get_module_current_status(module.get_name()) == ModuleBase.MODULE_STATUS_ONLINE
+
+    @pytest.mark.parametrize("admin_status,oper_status", [
+        ('up', ModuleBase.MODULE_STATUS_ONLINE),
+        ('down', ModuleBase.MODULE_STATUS_OFFLINE),
+        (ModuleBase.MODULE_STATUS_EMPTY, ModuleBase.MODULE_STATUS_OFFLINE),
+        ('down', ModuleBase.MODULE_STATUS_EMPTY),
+    ])
+    def test_no_warning_without_an_online_mismatch(self, admin_status, oper_status):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        updater.dpu_recovery_state["DPU0"]['state'] = DPU_STATE_READY
+        updater.module_table.hset("DPU0", "oper_status", oper_status)
+        set_dpu_states(updater, "DPU0")
+
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
+             patch.object(updater, 'get_module_admin_status', return_value=admin_status), \
+             patch.object(updater, 'log_warning') as mock_log:
+            updater.update_dpu_recovery_state()
+
+        mock_log.assert_not_called()
+
+    @pytest.mark.parametrize("clear_with", ['admin_up', 'offline'])
+    def test_warning_rearms_when_the_mismatch_clears(self, clear_with):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        updater.module_db_update()
+        set_dpu_states(updater, "DPU0")
+
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
+             patch.object(updater, 'get_module_admin_status', return_value='down') as mock_admin_status, \
+             patch.object(updater, 'log_warning') as mock_log:
+            updater.update_dpu_recovery_state()
+            mock_log.assert_called_once()
+
+            if clear_with == 'admin_up':
+                mock_admin_status.return_value = 'up'
+            else:
+                updater.module_table.hset("DPU0", "oper_status", ModuleBase.MODULE_STATUS_OFFLINE)
+            updater.update_dpu_recovery_state()
+            assert mock_log.call_count == 1
+
+            mock_admin_status.return_value = 'down'
+            updater.module_table.hset("DPU0", "oper_status", ModuleBase.MODULE_STATUS_ONLINE)
+            updater.update_dpu_recovery_state()
+
+        assert mock_log.call_count == 2
+
+    @pytest.mark.parametrize("admin_status", ['down', ModuleBase.MODULE_STATUS_EMPTY])
+    def test_planned_shutdown_suppresses_warning_until_complete(self, admin_status):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        updater.module_db_update()
+        set_dpu_states(updater, "DPU0")
+        module = chassis.module_list[0]
+        module.set_module_state_transition("DPU0", "shutdown")
+        updater.module_table.hset("DPU0", "transition_type", "shutdown")
+
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
+             patch.object(updater, 'get_module_admin_status', return_value=admin_status), \
+             patch.object(updater, 'log_warning') as mock_log:
+            updater.update_dpu_recovery_state()
+            mock_log.assert_not_called()
+
+            module.clear_module_state_transition("DPU0")
+            updater.update_dpu_recovery_state()
+            mock_log.assert_called_once()
+
+
 # ============================================================================
 # Test: ManualIntervention state
 # ============================================================================
