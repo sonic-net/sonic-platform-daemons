@@ -1575,7 +1575,7 @@ class SmartSwitchModuleUpdater(ModuleUpdater):
                     "Unexpected: Module {} is Online with admin_status={}; expected Offline".format(
                         name, configured_status))
                 recovery['unexpected_online_warned'] = True
-        else:
+        elif admin_status == 'up' or oper_status != str(ModuleBase.MODULE_STATUS_ONLINE):
             recovery.pop('unexpected_online_warned', None)
 
         # DPU is not administratively up — no automatic recovery; just
