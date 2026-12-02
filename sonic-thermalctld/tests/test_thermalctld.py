@@ -1398,8 +1398,8 @@ class TestThermalControlDaemon(object):
 
         with mock.patch.object(swsscommon.SonicDBConfig, 'initializeGlobalConfig', wraps=swsscommon.SonicDBConfig.initializeGlobalConfig) as mock_init_global:
             daemon_thermalctld = thermalctld.ThermalControlDaemon(5, 60, 30)
-            mock_init_global.assert_called_once()
             daemon_thermalctld.deinit()
+            mock_init_global.assert_called_once()
 
         swsscommon.SonicDBConfig.reset()
 
@@ -1411,7 +1411,7 @@ class TestThermalControlDaemon(object):
 
         with mock.patch.object(swsscommon.SonicDBConfig, 'initializeGlobalConfig') as mock_init_global:
             daemon_thermalctld = thermalctld.ThermalControlDaemon(5, 60, 30)
-            mock_init_global.assert_not_called()
             daemon_thermalctld.deinit()
+            mock_init_global.assert_not_called()
 
         swsscommon.SonicDBConfig.reset()
