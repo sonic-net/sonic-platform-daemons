@@ -1,0 +1,43 @@
+[package]
+name = "sonic-xcvrd-rs"
+version = "1.0.0"
+edition = "2021"
+authors = ["SONiC Team <sonic-dev@lists.sonicfoundation.dev>"]
+description = "SONiC transceiver management daemon in Rust"
+license = "Apache-2.0"
+
+[lib]
+name = "xcvrd_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xcvrd"
+path = "src/main.rs"
+
+[dependencies]
+platform-api = { workspace = true }
+platform-provider = { workspace = true }
+pmon-common = { path = "../pmon-common" }
+swss-common = { workspace = true }
+# `preserve_order` keeps parsed JSON objects in insertion order (IndexMap), matching
+# Python dict semantics the media/optics SI parsers rely on: `is_si_per_speed_supported`
+# inspects the FIRST key, `get_media_settings_for_speed`/medium-lane matching return the
+# FIRST regex-matching key, and `CustomMediaSettingsParser.to_db_value` serialises the
+# custom attrs in file order.
+serde_json = { version = "1", features = ["preserve_order"] }
+# Python-compatible regex (backtracking engine w/ lookaround) for the media/optics SI key
+# matching (`re.match`/`re.fullmatch` over vendor/media/lane-speed patterns).
+fancy-regex = "0.13"
+libc = "0.2"
+log = "0.4"
+# Non-platform SONiC utilities (DB configuration, namespaces and device_info).
+# Keep aligned with platform-common's platform-pyo3 to share one interpreter.
+pyo3 = { version = "0.30", features = ["auto-initialize"] }
+
+[dev-dependencies]
+pmon-common = { path = "../pmon-common", features = ["testing"] }
+tempfile = ">=3, <3.28"
+
+[features]
+# Run Python xcvrd against Rust xcvrd on the same mock platform (`src/parity`).
+parity = ["pmon-common/parity"]

@@ -304,17 +304,18 @@ mod tests {
     use super::*;
     use platform_api::PlatformError;
     use pmon_common::db::MockTable;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn a_startup_exception_is_retried_until_publication_succeeds() {
         struct Recovering {
-            calls: usize,
+            calls: AtomicUsize,
             table: MockTable,
         }
         impl PlatformApi for Recovering {
-            fn eeprom_update_db(&mut self) -> Result<EepromUpdate, PlatformError> {
-                self.calls += 1;
-                if self.calls == 1 {
+            fn eeprom_update_db(&self) -> Result<EepromUpdate, PlatformError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
                     return Err(PlatformError::Backend("symlink not ready".into()));
                 }
                 self.table
@@ -325,7 +326,7 @@ mod tests {
         }
         let table = MockTable::new();
         let mut platform = Recovering {
-            calls: 0,
+            calls: AtomicUsize::new(0),
             table: table.clone(),
         };
         run(
@@ -338,7 +339,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            platform.calls, 2,
+            platform.calls.load(Ordering::SeqCst),
+            2,
             "stop retrying only after successful publication"
         );
         assert!(table
@@ -357,7 +359,7 @@ mod tests {
         answer: EepromUpdate,
         /// Answer with this error instead of writing.
         error: Option<PlatformError>,
-        calls: usize,
+        calls: AtomicUsize,
     }
 
     impl FakePlatform {
@@ -367,14 +369,14 @@ mod tests {
                 rows,
                 answer: EepromUpdate::Updated,
                 error: None,
-                calls: 0,
+                calls: AtomicUsize::new(0),
             }
         }
     }
 
     impl PlatformApi for FakePlatform {
-        fn eeprom_update_db(&mut self) -> Result<EepromUpdate, PlatformError> {
-            self.calls += 1;
+        fn eeprom_update_db(&self) -> Result<EepromUpdate, PlatformError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(e) = self.error.clone() {
                 return Err(e);
             }
@@ -401,7 +403,7 @@ mod tests {
         for _ in 0..3 {
             publication.step(&mut platform, &table).unwrap();
         }
-        assert_eq!(platform.calls, 4);
+        assert_eq!(platform.calls.load(Ordering::SeqCst), 4);
         assert_eq!(
             log.lines()
                 .iter()
@@ -413,7 +415,7 @@ mod tests {
         publication.step(&mut platform, &table).unwrap();
         publication.step(&mut platform, &table).unwrap();
         assert!(table.field("0x21", "Value").is_some());
-        assert_eq!(platform.calls, 5);
+        assert_eq!(platform.calls.load(Ordering::SeqCst), 5);
         assert_eq!(
             log.lines()
                 .iter()
@@ -531,7 +533,11 @@ mod tests {
 
         let code = run(&mut p, &t, &mut cycles).await;
         assert_eq!(code, 143, "the exit code is the signal's");
-        assert_eq!(p.calls, 1, "published once, before the first wait");
+        assert_eq!(
+            p.calls.load(Ordering::SeqCst),
+            1,
+            "published once, before the first wait"
+        );
         assert!(t.is_empty(), "a stale EEPROM is worse than no EEPROM");
     }
 
@@ -544,11 +550,11 @@ mod tests {
         let mut publication = Publication::start(&mut p, &t).unwrap();
 
         publication.step(&mut p, &t).unwrap();
-        assert_eq!(p.calls, 1);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
 
         t.del("0x21").unwrap();
         publication.step(&mut p, &t).unwrap();
-        assert_eq!(p.calls, 2);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2);
         assert_eq!(t.keys(), vec!["0x21".to_string(), "TlvHeader".to_string()]);
     }
 
@@ -584,10 +590,11 @@ mod tests {
         t.del("0x21").unwrap();
         publication.step(&mut p, &t).unwrap();
         assert_eq!(publication.keys, Some(["TlvHeader".to_string()].into()));
-        assert_eq!(p.calls, 2);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2);
         publication.step(&mut p, &t).unwrap();
         assert_eq!(
-            p.calls, 2,
+            p.calls.load(Ordering::SeqCst),
+            2,
             "the new key set settles without a further write"
         );
     }
@@ -603,7 +610,11 @@ mod tests {
             code: 0,
         };
         run(&mut p, &t, &mut cycles).await;
-        assert_eq!(p.calls, 1, "five cycles, one publish");
+        assert_eq!(
+            p.calls.load(Ordering::SeqCst),
+            1,
+            "five cycles, one publish"
+        );
     }
 
     /// A platform that cannot answer does not get its failure adopted as the
@@ -652,7 +663,11 @@ mod tests {
         )
         .await;
         assert_eq!(code, ERR_DB_WRITE);
-        assert_eq!(p.calls, 0, "nothing was asked of the platform");
+        assert_eq!(
+            p.calls.load(Ordering::SeqCst),
+            0,
+            "nothing was asked of the platform"
+        );
         assert!(log.logged(log::Level::Error, "Failed to open EEPROM_INFO"));
     }
 
