@@ -556,6 +556,10 @@ def notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_ma
     orchagent stop deferring and bring the port up on default serdes."""
     if not xcvr_table_helper:
         return
+    # Idempotent: if APPL_DB already holds UNAVAIL, don't re-write it - avoids churn on the 60s
+    # EEPROM-retry give-up path and keeps warm restart hitless.
+    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) == SI_SETTINGS_UNAVAIL_VALUE:
+        return
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
     if asic_index is None:
         return
@@ -598,31 +602,35 @@ def notify_si_settings_default(logical_port_name, xcvr_table_helper, port_mappin
 
 
 def notify_media_setting(logical_port_name, transceiver_dict,
-                         xcvr_table_helper, port_mapping):
+                         xcvr_table_helper, port_mapping, is_boot_scan=False):
 
     if not xcvr_table_helper:
         helper_logger.log_error("Notify media setting: xcvr_table_helper "
                                 "not initialized for lport {}".format(logical_port_name))
         return
 
-    # Idempotent (warm-safe): skip if APPL_DB already holds a terminal value - re-publishing on a warm
-    # restart could make orchagent reprogram serdes on an up MAC.
-    if not xcvr_table_helper.is_si_settings_update_required(logical_port_name, port_mapping):
+    # Fire-once (warm-safe). NOTIFIED is the hard terminal: never re-publish it - re-publishing on a
+    # warm restart could make orchagent reprogram serdes on an up MAC. UNAVAIL is a soft terminal:
+    # fall through so a later successful read can upgrade the port to NOTIFIED; the UNAVAIL-publishing
+    # paths below are no-ops when the field is already UNAVAIL, so this stays warm-safe and churn-free.
+    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) == SI_SETTINGS_NOTIFIED_VALUE:
         helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
                                  "skipping re-publish".format(logical_port_name))
         return
 
-    # Warm-upgrade guard: a warm boot from an image that never wrote si_settings_notification
-    # (an image predating this SI sync / NPU_SI) leaves the field absent while the MAC stays up (host_tx_ready 'true',
-    # retained in STATE_DB). Publishing NOTIFIED then carries serdes FVs that orchagent would use to
-    # reprogram - and bounce - the live MAC once its warm-restore window closes. Publish UNAVAIL
-    # instead: it releases the gate with no serdes, so no flap. Warm only - a fast reboot re-inits the
-    # ASIC (MAC is down), so NOTIFIED is safe and required there.
+    # Warm-upgrade guard (one-shot, boot-present ports only): a warm boot from an image that never
+    # wrote si_settings_notification (pre-fire-once / NPU_SI) leaves the field absent while the MAC
+    # stays up (host_tx_ready 'true', retained in STATE_DB). Publishing NOTIFIED then carries serdes
+    # FVs that orchagent would use to reprogram - and bounce - the live MAC. Publish UNAVAIL instead:
+    # it releases the gate with no serdes, so no flap. This is decided once at xcvrd start, so it is
+    # gated on is_boot_scan (only the boot scan over ports present then passes it). A later SFP insert
+    # is never a warm-upgrade retained-up port, so it takes the normal path and gets NOTIFIED - without
+    # is_boot_scan the warm-restore flag would stay set for the whole uptime (restore_count clears only
+    # on a cold start) and wrongly give every post-reboot insert UNAVAIL. Warm only - a fast reboot
+    # re-inits the ASIC (MAC down), so NOTIFIED is safe and required there.
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
-    if asic_index is not None:
+    if is_boot_scan and asic_index is not None:
         ns = common.get_namespace_from_asic_id(asic_index)
-        # Warm-restore flag first: outside the warm window (the common case) this short-circuits
-        # before the APPL_DB / STATE_DB reads below.
         if (common.is_syncd_warm_restore_complete(ns)
                 and not common.is_fast_reboot_enabled(ns)
                 and xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
