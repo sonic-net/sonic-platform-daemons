@@ -1103,12 +1103,12 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "platform-api"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=71e8d866494d1eae5d5310963301356c7bccc185#71e8d866494d1eae5d5310963301356c7bccc185"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 
 [[package]]
 name = "platform-provider"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=71e8d866494d1eae5d5310963301356c7bccc185#71e8d866494d1eae5d5310963301356c7bccc185"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 dependencies = [
  "platform-api",
  "platform-pyo3",
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "platform-pyo3"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=71e8d866494d1eae5d5310963301356c7bccc185#71e8d866494d1eae5d5310963301356c7bccc185"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
 dependencies = [
  "libc",
  "platform-api",
@@ -1604,6 +1604,22 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sonic-chassisd-rs"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "log",
+ "platform-api",
+ "platform-provider",
+ "pmon-common",
+ "serde_json",
+ "swss-common",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
