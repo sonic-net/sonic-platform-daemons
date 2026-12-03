@@ -79,6 +79,12 @@ class DomInfoUpdateBase(threading.Thread):
     def create_dom_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
         return DOMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
 
+    def create_vdm_utils(self, port_obj_dict, logger):
+        return VDMUtils(port_obj_dict, logger)
+
+    def create_vdm_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
+        return VDMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
+
     def get_dom_polling_from_config_db(self, lport):
         """
             Returns the value of dom_polling field from PORT table in CONFIG_DB
@@ -197,8 +203,8 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
         self.xcvrd_utils = XCVRDUtils(self.port_obj_dict, self.helper_logger)
         self.dom_db_utils = self.create_dom_db_utils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.db_utils = self.dom_db_utils
-        self.vdm_utils = VDMUtils(self.port_obj_dict, self.helper_logger)
-        self.vdm_db_utils = VDMDBUtils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
+        self.vdm_utils = self.create_vdm_utils(self.port_obj_dict, self.helper_logger)
+        self.vdm_db_utils = self.create_vdm_db_utils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.status_db_utils = StatusDBUtils(self.port_obj_dict, self.port_mapping, self.xcvr_table_helper, self.task_stopping_event, self.helper_logger)
         self.dom_update_interval = self.DEFAULT_DOM_INFO_UPDATE_PERIOD_SECS
         if dom_update_interval is not None:
@@ -411,43 +417,49 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
                 self.log_warning("Got exception {} while processing transceiver status hw flags for "
                                  "port {}, ignored".format(repr(e), logical_port_name))
                 continue
-            if self.vdm_utils.is_transceiver_vdm_supported(physical_port):
-                # Step (a): If statistic observables are supported and not in LPMODE,
-                #           freeze VDM, capture statistic observables and PM info,
-                #           then unfreeze VDM.
-                vdm_statistic_values = {}
-                need_freeze = self.vdm_utils.is_vdm_statistic_supported(physical_port) and \
-                               not self.xcvrd_utils.is_transceiver_lpmode_on(physical_port)
-                if need_freeze:
-                    with self.vdm_utils.vdm_freeze_context(physical_port) as vdm_frozen:
-                        if not vdm_frozen:
-                            self.log_error("Failed to freeze VDM stats for port {}".format(physical_port))
-                        else:
-                            try:
-                                vdm_statistic_values = self.vdm_utils.get_vdm_real_values_statistic(physical_port) or {}
-                            except (KeyError, TypeError) as e:
-                                self.log_warning("Got exception {} while processing vdm statistic values for port {}, ignored".format(repr(e), logical_port_name))
-                            try:
-                                self.post_port_pm_info_to_db(logical_port_name, self.port_mapping, self.xcvr_table_helper.get_pm_tbl(asic_index), self.task_stopping_event)
-                            except (KeyError, TypeError) as e:
-                                self.log_warning("Got exception {} while posting pm info to DB for port {}, ignored".format(repr(e), logical_port_name))
+            self.publish_vdm_data(physical_port, logical_port_name, asic_index)
 
-                # Step (b): Capture basic observables, merge with statistic
-                #           observables, and post to DB
-                try:
-                    vdm_basic_values = self.vdm_utils.get_vdm_real_values_basic(physical_port) or {}
-                    vdm_merged_values = {**vdm_basic_values, **vdm_statistic_values}
-                    self.vdm_db_utils.post_port_vdm_real_values_from_dict_to_db(logical_port_name, vdm_merged_values)
-                except (KeyError, TypeError) as e:
-                    self.log_warning("Got exception {} while posting vdm values to DB for port {}, ignored".format(repr(e), logical_port_name))
+    def publish_vdm_data(self, physical_port, logical_port_name, asic_index):
+        """Read and publish the VDM real values and flags of one physical port."""
+        if not self.vdm_utils.is_transceiver_vdm_supported(physical_port):
+            return
 
-                # Step (c): Update VDM flags to DB.
-                #           Flags are COR (Clear On Read), so read them last
-                #           to capture the most recent state.
-                try:
-                    self.vdm_db_utils.post_port_vdm_flags_to_db(logical_port_name)
-                except (KeyError, TypeError) as e:
-                    self.log_warning("Got exception {} while processing vdm flags for port {}, ignored".format(repr(e), logical_port_name))
+        # Step (a): If statistic observables are supported and not in LPMODE,
+        #           freeze VDM, capture statistic observables and PM info,
+        #           then unfreeze VDM.
+        vdm_statistic_values = {}
+        need_freeze = self.vdm_utils.is_vdm_statistic_supported(physical_port) and \
+                       not self.xcvrd_utils.is_transceiver_lpmode_on(physical_port)
+        if need_freeze:
+            with self.vdm_utils.vdm_freeze_context(physical_port) as vdm_frozen:
+                if not vdm_frozen:
+                    self.log_error("Failed to freeze VDM stats for port {}".format(physical_port))
+                else:
+                    try:
+                        vdm_statistic_values = self.vdm_utils.get_vdm_real_values_statistic(physical_port) or {}
+                    except (KeyError, TypeError) as e:
+                        self.log_warning("Got exception {} while processing vdm statistic values for port {}, ignored".format(repr(e), logical_port_name))
+                    try:
+                        self.post_port_pm_info_to_db(logical_port_name, self.port_mapping, self.xcvr_table_helper.get_pm_tbl(asic_index), self.task_stopping_event)
+                    except (KeyError, TypeError) as e:
+                        self.log_warning("Got exception {} while posting pm info to DB for port {}, ignored".format(repr(e), logical_port_name))
+
+        # Step (b): Capture basic observables, merge with statistic
+        #           observables, and post to DB
+        try:
+            vdm_basic_values = self.vdm_utils.get_vdm_real_values_basic(physical_port) or {}
+            vdm_merged_values = {**vdm_basic_values, **vdm_statistic_values}
+            self.vdm_db_utils.post_port_vdm_real_values_from_dict_to_db(logical_port_name, vdm_merged_values)
+        except (KeyError, TypeError) as e:
+            self.log_warning("Got exception {} while posting vdm values to DB for port {}, ignored".format(repr(e), logical_port_name))
+
+        # Step (c): Update VDM flags to DB.
+        #           Flags are COR (Clear On Read), so read them last
+        #           to capture the most recent state.
+        try:
+            self.vdm_db_utils.post_port_vdm_flags_to_db(logical_port_name)
+        except (KeyError, TypeError) as e:
+            self.log_warning("Got exception {} while processing vdm flags for port {}, ignored".format(repr(e), logical_port_name))
 
     def on_port_update_event(self, port_change_event):
         """Called when a port change event is received
