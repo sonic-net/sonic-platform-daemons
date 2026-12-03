@@ -2282,6 +2282,9 @@ class TestXcvrdScript(object):
         app_port_tbl = Table("APPL_DB", 'PORT_TABLE')
         xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=app_port_tbl)
         xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
+        # No terminal value yet (publish path); also keeps notify_si_settings_unavailable's idempotent
+        # read off the unmocked app_port_read_tbl on the expect_unavail path.
+        xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=None)
         port_mapping = PortMapping()
         port_change_event = PortChangeEvent('Ethernet0', index, 0, PortChangeEvent.PORT_ADD)
         port_mapping.handle_port_change_event(port_change_event)
@@ -2510,6 +2513,7 @@ class TestXcvrdScript(object):
         app_port_tbl = Table("APPL_DB", 'PORT_TABLE')
         xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=app_port_tbl)
         xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=None)
 
         # Mock gearbox_line_lanes_dict to simulate gearbox configuration
         gearbox_lanes_dict = {logical_port_name: gearbox_line_lanes}
