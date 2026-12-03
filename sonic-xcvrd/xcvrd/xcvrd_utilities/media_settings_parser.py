@@ -609,14 +609,16 @@ def notify_media_setting(logical_port_name, transceiver_dict,
                                 "not initialized for lport {}".format(logical_port_name))
         return
 
-    # Fire-once (warm-safe). NOTIFIED is the hard terminal: never re-publish it - re-publishing on a
-    # warm restart could make orchagent reprogram serdes on an up MAC. UNAVAIL is a soft terminal:
-    # fall through so a later successful read can upgrade the port to NOTIFIED; the UNAVAIL-publishing
-    # paths below are no-ops when the field is already UNAVAIL, so this stays warm-safe and churn-free.
-    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) == SI_SETTINGS_NOTIFIED_VALUE:
-        helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
-                                 "skipping re-publish".format(logical_port_name))
-        return
+    # Fire-once (warm-safe). A terminal value means already published (this run or warm-retained):
+    # NOTIFIED is hard - never re-publish it, re-publishing on a warm restart could make orchagent
+    # reprogram serdes on an up MAC. UNAVAIL is soft - fall through so a later successful read can
+    # upgrade the port to NOTIFIED; the UNAVAIL-publishing paths below are no-ops when the field is
+    # already UNAVAIL, so this stays warm-safe and churn-free.
+    if not xcvr_table_helper.is_si_settings_update_required(logical_port_name, port_mapping):
+        if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) != SI_SETTINGS_UNAVAIL_VALUE:
+            helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
+                                     "skipping re-publish".format(logical_port_name))
+            return
 
     # Warm-upgrade guard (one-shot, boot-present ports only): a warm boot from an image that never
     # wrote si_settings_notification (pre-fire-once / NPU_SI) leaves the field absent while the MAC

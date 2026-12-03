@@ -2008,6 +2008,7 @@ class TestXcvrdScript(object):
         # NOTIFIED is the hard terminal: when APPL_DB already holds NOTIFIED, notify_media_setting
         # re-publishes nothing (keeps a warm restart hitless, no serdes reprogram on an up MAC).
         xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = False
         xcvr_table_helper.get_si_settings_notification.return_value = SI_SETTINGS_NOTIFIED_VALUE
         port_mapping = PortMapping()
         port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
@@ -2019,12 +2020,14 @@ class TestXcvrdScript(object):
     @patch('xcvrd.xcvrd_utilities.media_settings_parser.media_settings_present', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value=''))
     @patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=False))
+    @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0)))
     def test_notify_media_setting_unavail_is_soft_terminal(self, mock_unavail):
         # UNAVAIL is a soft terminal: unlike NOTIFIED it must NOT hard-skip, so a later successful read
         # (e.g. after an EEPROM-retry give-up) can upgrade the port to NOTIFIED. Prove notify_media_setting
         # falls through to the publish path when APPL_DB already holds UNAVAIL.
         xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = False
         xcvr_table_helper.get_si_settings_notification.return_value = SI_SETTINGS_UNAVAIL_VALUE
         port_mapping = PortMapping()
         port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
