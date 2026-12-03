@@ -9,8 +9,23 @@ other PMON Rust daemons and shares `crates/pmon-common` for syslog logging,
 shutdown plumbing, and Python-vs-Rust parity testing.
 
 - **Binary & Packaging:** Builds `/usr/bin/xcvrd` (packaged as `sonic-xcvrd-rs`).
-  The Python daemon remains installed at `/usr/local/bin/xcvrd`; startup
-  configuration (`pmon_daemon_control.json`) selects which binary runs.
+  The Python daemon remains installed at `/usr/local/bin/xcvrd`. Companion
+  `sonic-buildimage` wiring (`use_rust_xcvrd` / `pmon_daemon_control.json` and
+  supervisord template selection) is pending in a follow-up PR; nothing in the
+  image selects `/usr/bin/xcvrd` by default yet.
+- **CLI & Runtime Knobs:**
+  - `--platform-api <pyo3|native>` (default: `pyo3`) selects the
+    `platform-provider` backend, matching the other PMON Rust daemons so
+    supervisord templates can pass `--platform-api` uniformly.
+  - `XCVRD_LEGACY_STATUS_TABLE=1` enables mirroring SW status fields into the
+    legacy `TRANSCEIVER_STATUS` table alongside `TRANSCEIVER_STATUS_SW` when
+    needed for older consumers.
+  - **Startup Setup Retry:** Transient boot setup failures (e.g., Redis or
+    platform bridge temporarily unavailable before the daemon comes up) are
+    retried every 3 seconds until either startup succeeds or a shutdown signal
+    (`SIGTERM`/`SIGINT`) arrives. Once running, `SIGTERM`/`SIGINT` exits `0`,
+    unrecoverable SFP system errors exit `4`, and detected CPO ports exit `1`
+    without retrying.
 - **Platform Access:** Uses `platform-api` and `platform-provider` from
   `sonic-platform-common` (physical-port-indexed `get_sfps(indices)` and
   non-blocking decoder-level `sfp_set_xcvr_lpmode()`), with no daemon-local

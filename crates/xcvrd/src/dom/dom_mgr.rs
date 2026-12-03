@@ -547,12 +547,21 @@ impl DomInfoUpdateTask {
             return;
         };
 
-        // A port stuck in a blocking error state is skipped entirely (no posting).
-        if detect_port_in_error_status(
+        // A port stuck in a blocking error state (or whose status row cannot be read) is
+        // skipped so we never poll EEPROM when blocking status is indeterminate.
+        match detect_port_in_error_status(
             logical_port_name,
             self.table_helper.get_status_sw_tbl(asic_index),
         ) {
-            return;
+            Ok(true) => return,
+            Err(e) => {
+                log::warn!(
+                    "Deferring DOM poll for {logical_port_name}: failed to read transceiver \
+                     status row: {e}"
+                );
+                return;
+            }
+            Ok(false) => {}
         }
 
         // Poll module presence over the HAL (mirrors `_wrapper_get_presence`); an
@@ -1165,11 +1174,19 @@ impl DomInfoUpdateTask {
             return LinkChangeReread::Settled;
         };
 
-        if detect_port_in_error_status(
+        match detect_port_in_error_status(
             first_logical_port,
             self.table_helper.get_status_sw_tbl(asic_index),
         ) {
-            return LinkChangeReread::Settled;
+            Ok(true) => return LinkChangeReread::Settled,
+            Err(e) => {
+                log::warn!(
+                    "Deferring link-change diagnostics for {first_logical_port}: failed to read \
+                     transceiver status row: {e}"
+                );
+                return LinkChangeReread::TransientRead;
+            }
+            Ok(false) => {}
         }
 
         let present = self
@@ -1544,18 +1561,28 @@ impl DomThermalInfoUpdateTask {
             else {
                 continue;
             };
-            if !detect_port_in_error_status(
+            match detect_port_in_error_status(
                 logical_port_name,
                 self.table_helper.get_status_sw_tbl(asic_index),
             ) {
-                let present = self
-                    .hal
-                    .sfp(physical_port)
-                    .ok()
-                    .and_then(|s| s.get_presence().ok())
-                    .unwrap_or(false);
-                if !present {
+                Ok(true) => {}
+                Err(e) => {
+                    log::warn!(
+                        "Deferring DOM temperature poll for {logical_port_name}: failed to read \
+                         transceiver status row: {e}"
+                    );
                     continue;
+                }
+                Ok(false) => {
+                    let present = self
+                        .hal
+                        .sfp(physical_port)
+                        .ok()
+                        .and_then(|s| s.get_presence().ok())
+                        .unwrap_or(false);
+                    if !present {
+                        continue;
+                    }
                 }
             }
             self.dom_db.post_port_dom_temperature_info_to_db(
@@ -4327,6 +4354,51 @@ mod tests {
                 .as_deref(),
             Some("42.5"),
             "a runtime-added logical port must be polled on the next DOM pass"
+        );
+    }
+
+    #[test]
+    fn test_status_sw_read_failure_defers_dom_poll_and_retains_link_change_retry() {
+        let task = task_with(&[("Ethernet0", 0)], vec![dom_module()], true);
+        let status_sw = task
+            .table_helper
+            .get_status_sw_tbl(0)
+            .as_any()
+            .downcast_ref::<crate::mock::MockDbTable>()
+            .unwrap();
+        status_sw.set_fail_reads(true);
+
+        // Periodic poll must defer (no DOM sensor row written) when status row read fails.
+        task.poll_once(&AtomicBool::new(false));
+        assert_eq!(
+            task.table_helper
+                .get_dom_tbl(0)
+                .get_size_for_key("Ethernet0"),
+            0,
+            "DOM poll must defer when TRANSCEIVER_STATUS_SW read fails"
+        );
+
+        // Link-change diagnostic re-read must return TransientRead (retaining pending retry).
+        let reread = task.update_port_db_diagnostics_on_link_change(0, &AtomicBool::new(false));
+        assert_eq!(
+            reread,
+            LinkChangeReread::TransientRead,
+            "link-change re-read must defer and retain retry when status row read fails"
+        );
+
+        // Once status row reads recover, both periodic poll and link-change re-read succeed.
+        status_sw.set_fail_reads(false);
+        task.poll_once(&AtomicBool::new(false));
+        assert!(
+            task.table_helper
+                .get_dom_tbl(0)
+                .get_size_for_key("Ethernet0")
+                > 0,
+            "DOM poll should proceed once TRANSCEIVER_STATUS_SW read recovers"
+        );
+        assert_eq!(
+            task.update_port_db_diagnostics_on_link_change(0, &AtomicBool::new(false)),
+            LinkChangeReread::Settled
         );
     }
 }

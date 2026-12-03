@@ -70,17 +70,24 @@ pub fn fetch_generic_error_description(error_bits: u32) -> Vec<String> {
 
 /// `detect_port_in_error_status(logical_port, status_sw_tbl)` — gate DOM polling on a
 /// blocking error present in `TRANSCEIVER_STATUS_SW.error`.
-pub fn detect_port_in_error_status(logical_port_name: &str, status_sw_tbl: &dyn DbTable) -> bool {
+///
+/// Uses `get_checked()` so a transient Redis read failure returns `Err` instead of
+/// `Ok(false)` (which would falsely report the port as unblocked and allow EEPROM reads
+/// against a blocked port).
+pub fn detect_port_in_error_status(
+    logical_port_name: &str,
+    status_sw_tbl: &dyn DbTable,
+) -> crate::error::Result<bool> {
     // Mirror sfp_status_helper.detect_port_in_error_status: a missing row / missing
     // `error` field is not an error; otherwise the port is blocked iff its `error`
     // description contains the blocking sentinel.
-    match status_sw_tbl.get(logical_port_name) {
-        Some(row) => row
+    match status_sw_tbl.get_checked(logical_port_name)? {
+        Some(row) => Ok(row
             .iter()
             .find(|(k, _)| k == "error")
             .map(|(_, error)| error.contains(SFP_ERROR_DESCRIPTION_BLOCKING))
-            .unwrap_or(false),
-        None => false,
+            .unwrap_or(false)),
+        None => Ok(false),
     }
 }
 
@@ -95,19 +102,19 @@ mod tests {
         use crate::mock::MockDbTable;
         let status_sw = MockDbTable::new("TRANSCEIVER_STATUS_SW");
         // No row → not in error.
-        assert!(!detect_port_in_error_status("Ethernet0", &status_sw));
+        assert!(!detect_port_in_error_status("Ethernet0", &status_sw).unwrap());
         // Row without an `error` field → not in error.
         status_sw.set("Ethernet0", &[("status".into(), "1".into())]);
-        assert!(!detect_port_in_error_status("Ethernet0", &status_sw));
+        assert!(!detect_port_in_error_status("Ethernet0", &status_sw).unwrap());
         // `error` = "N/A" (no blocking sentinel) → not blocked.
         status_sw.set("Ethernet0", &[("error".into(), "N/A".into())]);
-        assert!(!detect_port_in_error_status("Ethernet0", &status_sw));
+        assert!(!detect_port_in_error_status("Ethernet0", &status_sw).unwrap());
         // `error` contains the blocking sentinel → blocked.
         status_sw.set(
             "Ethernet0",
             &[("error".into(), SFP_ERROR_DESCRIPTION_BLOCKING.into())],
         );
-        assert!(detect_port_in_error_status("Ethernet0", &status_sw));
+        assert!(detect_port_in_error_status("Ethernet0", &status_sw).unwrap());
         // Blocking sentinel joined with another description still blocks.
         status_sw.set(
             "Ethernet0",
@@ -116,7 +123,10 @@ mod tests {
                 format!("{}|Power budget exceeded", SFP_ERROR_DESCRIPTION_BLOCKING),
             )],
         );
-        assert!(detect_port_in_error_status("Ethernet0", &status_sw));
+        assert!(detect_port_in_error_status("Ethernet0", &status_sw).unwrap());
+        // Indeterminate Redis read failure propagates Err instead of false.
+        status_sw.set_fail_reads(true);
+        assert!(detect_port_in_error_status("Ethernet0", &status_sw).is_err());
     }
 
     // Error-bit decode (needed early by the SfpStateUpdateTask error branch): the

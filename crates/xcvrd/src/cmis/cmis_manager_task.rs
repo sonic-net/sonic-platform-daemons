@@ -3755,6 +3755,79 @@ mod tests {
         assert_eq!(cmis_state(&th, "Ethernet0"), CMIS_STATE_DP_INIT);
     }
 
+    // An optics_si_settings entry that contains ONLY `ModulePrecoding` must NOT stage
+    // custom SI settings and must call `set_application` with EC=0 (DPConfigLane = 0x10),
+    // catching any regression where `has_settings` checks `raw_optics_si_dict` instead of
+    // the stripped `optics_si_dict`.
+    #[test]
+    fn ap_conf_module_precoding_only_keeps_explicit_control_zero_and_writes_0x10() {
+        let th = helper();
+        th.get_cfg_port_tbl(0)
+            .hset("Ethernet0", "admin_status", "up");
+        th.get_state_port_tbl(0)
+            .hset("Ethernet0", "host_tx_ready", "true");
+        th.get_intf_tbl(0).set("Ethernet0", &row(&[("dummy", "x")]));
+
+        let api = m6_bringup_api();
+        api.set_manufacturer("Credo");
+        api.set_model("TEST123");
+
+        let (mut task, stop) = m6_task(&th, &api);
+        task.set_optics_si_settings(json!({
+            "GLOBAL_MEDIA_SETTINGS": {
+                "0-31": {
+                    "50G_SPEED": {
+                        "CREDO-TEST123": {
+                            "ModulePrecoding": {
+                                "TP1": true,
+                                "TP4": true
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        m6_insert_e0(&mut task);
+
+        let mut reached = false;
+        for _ in 0..10 {
+            if cmis_state(&th, "Ethernet0") == CMIS_STATE_AP_CONF {
+                reached = true;
+                break;
+            }
+            task.process_ports_once(&stop);
+        }
+        assert!(reached, "bring-up never reached AP_CONF");
+
+        task.process_ports_once(&stop);
+        assert_eq!(
+            api.call_count("stage_custom_si_settings"),
+            0,
+            "ModulePrecoding-only entry must not stage custom SI settings"
+        );
+        assert_eq!(api.call_count("set_application"), 1);
+        assert_eq!(
+            api.last_set_application_ec(),
+            0,
+            "ModulePrecoding-only entry must keep EC=0"
+        );
+        assert_eq!(cmis_state(&th, "Ethernet0"), CMIS_STATE_DP_INIT);
+
+        // Also verify the resulting DPConfigLane register byte encoded by BridgeCmisApi
+        // for appl=1, lane_first=0, ec=0 is 0x10 (Explicit Control bit clear).
+        let sfp = MockSfp::present();
+        let writes = sfp.eeprom_writes.clone();
+        let bridge = crate::cmis::cmis_api::BridgeCmisApi::new(Box::new(sfp));
+        assert!(bridge.set_application(0x0f, 1, api.last_set_application_ec()));
+        let bytes: Vec<u8> = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        assert_eq!(bytes, vec![0x10, 0x10, 0x10, 0x10]);
+    }
+
     // A staging failure (page-10h write rejected) forces a CMIS reinit rather than applying
     // set_application — the module is bounced back through the state machine.
     #[test]

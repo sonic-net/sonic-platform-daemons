@@ -163,7 +163,18 @@ impl DbTable for MockDbTable {
     }
 
     fn get_keys(&self) -> Vec<String> {
-        self.inner.lock().unwrap().keys.clone()
+        self.keys_checked().unwrap_or_default()
+    }
+
+    fn keys_checked(&self) -> Result<Vec<String>> {
+        let g = self.inner.lock().unwrap();
+        if g.fail_reads {
+            return Err(XcvrdError::Db(format!(
+                "mock key enumeration failure on {}",
+                self.table_name
+            )));
+        }
+        Ok(g.keys.clone())
     }
 
     fn get_size(&self) -> usize {

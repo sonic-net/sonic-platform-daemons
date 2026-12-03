@@ -534,13 +534,28 @@ impl XcvrTableHelper {
         }
         let done = self.is_gearbox_config_done();
         let mut lanes = HashMap::new();
+        let mut read_failed = false;
         for asic in self.asics.values() {
-            for key in asic.gearbox_tbl.get_keys() {
+            let keys = match asic.gearbox_tbl.keys_checked() {
+                Ok(keys) => keys,
+                Err(e) => {
+                    log::warn!("get_gearbox_line_lanes_dict: key enumeration failed: {e}");
+                    read_failed = true;
+                    continue;
+                }
+            };
+            for key in keys {
                 if !key.starts_with("interface:") {
                     continue;
                 }
-                let Some(row) = asic.gearbox_tbl.get(&key) else {
-                    continue;
+                let row = match asic.gearbox_tbl.get_checked(&key) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        log::warn!("get_gearbox_line_lanes_dict: row read for {key} failed: {e}");
+                        read_failed = true;
+                        continue;
+                    }
                 };
                 let fields: HashMap<_, _> = row.into_iter().collect();
                 let Some(name) = fields.get("name").filter(|name| !name.is_empty()) else {
@@ -558,7 +573,7 @@ impl XcvrTableHelper {
                 }
             }
         }
-        if done {
+        if done && !read_failed {
             *self.gearbox_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(lanes.clone());
         }
         lanes
@@ -657,6 +672,44 @@ mod tests {
         assert_eq!(
             th.get_gearbox_line_lanes_dict(),
             HashMap::from([("Ethernet0".into(), 2), ("Ethernet8".into(), 4),])
+        );
+    }
+
+    #[test]
+    fn gearbox_key_enumeration_failure_does_not_poison_cache() {
+        let th = XcvrTableHelper::with_mock_tables(&[String::new()]);
+        th.asic(0)
+            .gearbox_tbl
+            .set("GearboxConfigDone", &[("status".into(), "true".into())]);
+        th.asic(0).gearbox_tbl.set(
+            "interface:1",
+            &[
+                ("name".into(), "Ethernet0".into()),
+                ("line_lanes".into(), "0,1,2,3".into()),
+            ],
+        );
+
+        let mock_tbl = th
+            .asic(0)
+            .gearbox_tbl
+            .as_any()
+            .downcast_ref::<crate::mock::MockDbTable>()
+            .unwrap();
+        // Inject read/key-enumeration failure; result is empty AND must not poison cache.
+        mock_tbl.set_fail_reads(true);
+        assert!(th.get_gearbox_line_lanes_dict().is_empty());
+
+        // Subsequent successful read populates the gearbox map and caches it.
+        mock_tbl.set_fail_reads(false);
+        assert_eq!(
+            th.get_gearbox_line_lanes_dict(),
+            HashMap::from([("Ethernet0".into(), 4)])
+        );
+        // Once cached after GearboxConfigDone + clean read, further reads hit the cache.
+        mock_tbl.set_fail_reads(true);
+        assert_eq!(
+            th.get_gearbox_line_lanes_dict(),
+            HashMap::from([("Ethernet0".into(), 4)])
         );
     }
 

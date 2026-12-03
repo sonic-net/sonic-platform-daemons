@@ -1,9 +1,14 @@
-//! Python `xcvrd` vs Rust `xcvrd` parity tests (`--features parity`).
+//! Python/Rust `xcvrd` parity and seam tests (`--features parity`).
 //!
-//! Runs the real Python `sonic-xcvrd` functions and the Rust `xcvrd` functions
-//! side by side against the same mock platform and compares STATE_DB / APPL_DB
-//! rows and CMIS EEPROM register writes (including 1-based physical indices,
-//! `ModulePrecoding`-only optics SI entries, and warm-reboot media SI gating).
+//! Compares specific Python `sonic-xcvrd` helpers and mock-platform semantics
+//! against the corresponding Rust `xcvrd` code paths:
+//! - 1-based physical port indexing via `sonic_platform` mock (`PlatformHal` +
+//!   `SfpStateUpdateTask`)
+//! - `optics_si_parser.split_module_precoding()` (Python vs Rust) and
+//!   `BridgeCmisApi::set_application()` Explicit Control bit encoding (`EC=0` -> `0x10`)
+//! - `BridgeCmisApi::set_lpmode(false, false)` non-blocking decoder seam
+//!
+//! These tests do not spawn or execute the full Python `xcvrd` daemon process.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;

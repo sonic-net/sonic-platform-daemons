@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use platform_api::PlatformApi;
+use platform_provider::PlatformImpl;
 
 use crate::cmis::cmis_api::{BridgeCmisApi, CmisApi};
 use crate::cmis::cmis_manager_task::{CmisApiFactory, CmisManagerTask};
@@ -193,14 +194,29 @@ fn decide_run_action(
 /// pmon supervisor command line to the daemon).
 const ENABLE_SFF_MGR_FLAG: &str = "--enable_sff_mgr";
 
-/// The command-line arguments the reference `xcvrd` accepts (`xcvrd.py:main`, `argparse`).
-#[derive(Debug, Default, PartialEq)]
+/// The command-line arguments the reference `xcvrd` accepts (`xcvrd.py:main`, `argparse`),
+/// plus `--platform-api <pyo3|native>` shared across all PMON Rust daemons.
+#[derive(Debug, PartialEq)]
 pub struct Args {
     pub skip_cmis_mgr: bool,
     pub skip_cpo_mgr: bool,
     pub enable_sff_mgr: bool,
     pub dom_temperature_poll_interval: Option<i64>,
     pub dom_update_interval: Option<i64>,
+    pub platform_api: PlatformImpl,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            skip_cmis_mgr: false,
+            skip_cpo_mgr: false,
+            enable_sff_mgr: false,
+            dom_temperature_poll_interval: None,
+            dom_update_interval: None,
+            platform_api: PlatformImpl::Pyo3,
+        }
+    }
 }
 
 /// Outcome of parsing argv, mirroring `argparse` (which exits 0 on `-h`, 2 on a usage error).
@@ -213,7 +229,7 @@ enum ArgsParse {
 
 const ARGS_USAGE: &str = "usage: xcvrd [-h] [--skip_cmis_mgr] [--skip_cpo_mgr] \
      [--enable_sff_mgr] [--dom_temperature_poll_interval DOM_TEMPERATURE_POLL_INTERVAL] \
-     [--dom_update_interval DOM_UPDATE_INTERVAL]";
+     [--dom_update_interval DOM_UPDATE_INTERVAL] [--platform-api {pyo3,native}]";
 
 impl Args {
     /// Parse from the process argv (skipping argv[0]); exit like `argparse` on `-h`/error.
@@ -250,6 +266,11 @@ impl Args {
                     } else if let Some(inline) = int_option(&arg, "--dom_update_interval") {
                         match resolve_int("--dom_update_interval", inline, &mut it) {
                             Ok(v) => out.dom_update_interval = Some(v),
+                            Err(e) => return ArgsParse::Error(e),
+                        }
+                    } else if let Some(inline) = int_option(&arg, "--platform-api") {
+                        match resolve_platform_api("--platform-api", inline, &mut it) {
+                            Ok(v) => out.platform_api = v,
                             Err(e) => return ArgsParse::Error(e),
                         }
                     } else {
@@ -290,6 +311,22 @@ fn resolve_int<I: Iterator<Item = String>>(
     raw.trim()
         .parse::<i64>()
         .map_err(|_| format!("argument {name}: invalid int value: '{raw}'"))
+}
+
+fn resolve_platform_api<I: Iterator<Item = String>>(
+    name: &str,
+    inline: Option<String>,
+    it: &mut I,
+) -> Result<PlatformImpl, String> {
+    let raw = match inline {
+        Some(v) => v,
+        None => it
+            .next()
+            .ok_or_else(|| format!("argument {name}: expected one argument"))?,
+    };
+    raw.trim()
+        .parse::<PlatformImpl>()
+        .map_err(|_| format!("argument {name}: invalid choice: '{raw}' (choose from pyo3, native)"))
 }
 
 /// Entry point. Runs the daemon and then EXITS — the reference `DaemonXcvrd.run` blocks on
@@ -334,7 +371,7 @@ pub fn run() -> ! {
 fn serve(args: &Args) -> Result<ServeOutcome, Box<dyn Error>> {
     let namespaces = env::front_end_namespaces()?;
 
-    let platform = Arc::new(env::open_platform()?);
+    let platform = Arc::new(env::open_platform(args.platform_api)?);
     let hal: Arc<dyn Hal> = Arc::new(PlatformHal::from_platform(Arc::clone(&platform)));
     let table_helper = Arc::new(XcvrTableHelper::new(&namespaces)?);
 
@@ -501,7 +538,7 @@ fn serve_with_dependencies(
             "{ENABLE_SFF_MGR_FLAG} set; starting SffManagerTask"
         );
         let sff_factory: SffApiFactory =
-            Box::new(|sfp| Some(Box::new(BridgeSffApi::new(sfp)) as Box<dyn SffApi>));
+            Box::new(|sfp| BridgeSffApi::try_new(sfp).map(|api| Box::new(api) as Box<dyn SffApi>));
         let sff_task = SffManagerTask::new(
             namespaces.clone(),
             hal.clone(),
@@ -698,6 +735,7 @@ mod tests {
                 enable_sff_mgr: true,
                 dom_temperature_poll_interval: Some(10),
                 dom_update_interval: Some(120),
+                platform_api: PlatformImpl::Pyo3,
             }
         );
     }
@@ -837,6 +875,53 @@ mod tests {
     }
 
     #[test]
+    fn install_signal_handlers_and_raise_sighup_does_not_terminate_or_stop() {
+        install_signal_handlers();
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        SIGHUP_RECEIVED.store(false, Ordering::SeqCst);
+        // SAFETY: SIGHUP handler is installed above and only sets SIGHUP_RECEIVED.
+        let rc = unsafe { libc::raise(libc::SIGHUP) };
+        assert_eq!(rc, 0, "raise(SIGHUP) must succeed");
+        assert!(
+            SIGHUP_RECEIVED.swap(false, Ordering::SeqCst),
+            "installed SIGHUP handler must record SIGHUP_RECEIVED"
+        );
+        assert!(
+            !SHUTDOWN_REQUESTED.load(Ordering::SeqCst),
+            "SIGHUP must not trigger shutdown"
+        );
+    }
+
+    #[test]
+    fn args_parse_accepts_platform_api_flag() {
+        let parsed = Args::parse(["--platform-api", "pyo3"].into_iter().map(str::to_string));
+        assert_eq!(
+            parsed,
+            ArgsParse::Parsed(Args {
+                platform_api: PlatformImpl::Pyo3,
+                ..Args::default()
+            })
+        );
+
+        let parsed_inline = Args::parse(
+            ["--platform-api=native", "--skip_cmis_mgr"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert_eq!(
+            parsed_inline,
+            ArgsParse::Parsed(Args {
+                skip_cmis_mgr: true,
+                platform_api: PlatformImpl::Native,
+                ..Args::default()
+            })
+        );
+
+        let bad = Args::parse(["--platform-api", "bogus"].into_iter().map(str::to_string));
+        assert!(matches!(bad, ArgsParse::Error(msg) if msg.contains("--platform-api")));
+    }
+
+    #[test]
     fn cpo_unsupported_exits_nonzero_without_retrying() {
         let r: Result<ServeOutcome, Box<dyn Error>> = Ok(ServeOutcome::CpoUnsupported);
         assert_eq!(
@@ -886,6 +971,7 @@ mod tests {
             enable_sff_mgr: false,
             dom_temperature_poll_interval: None,
             dom_update_interval: Some(60),
+            platform_api: PlatformImpl::Pyo3,
         };
         let outcome = serve_with_dependencies(
             &args,

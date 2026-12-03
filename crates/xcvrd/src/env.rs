@@ -22,8 +22,8 @@ pub const APPL_DB: i32 = 0;
 /// Open the transceiver HAL: PyO3 → `sonic_platform.Platform().get_chassis()`.
 ///
 /// The shared provider owns vendor initialization and Python platform access.
-pub fn open_platform() -> Result<Platform> {
-    Ok(platform_provider::open("xcvrd", PlatformImpl::Pyo3)?)
+pub fn open_platform(which: PlatformImpl) -> Result<Platform> {
+    Ok(platform_provider::open("xcvrd", which)?)
 }
 
 /// Detect whether the current platform configures any CPO (Co-Packaged Optics)
@@ -51,10 +51,50 @@ pub fn detect_cpo_ports(physical_ports: &[usize]) -> Result<Vec<usize>> {
     ))
 }
 
+/// Fallible JSON file lookup under HWSKU/platform directories for CPO detection.
+///
+/// Distinguishes confirmed absence (`Ok(None)` when neither directory has the file)
+/// from read or JSON parse failures (`Err`), so callers can fail closed when CPO
+/// metadata is unreadable or malformed.
+fn load_json_file_checked(
+    filename: &str,
+    platform_and_hwsku_dirs: Option<(String, String)>,
+) -> Result<Option<serde_json::Value>> {
+    let Some((platform_path, hwsku_path)) = platform_and_hwsku_dirs else {
+        return Ok(None);
+    };
+    let hwsku_file = std::path::Path::new(&hwsku_path).join(filename);
+    let platform_file = std::path::Path::new(&platform_path).join(filename);
+    let path = if hwsku_file.exists() {
+        hwsku_file
+    } else if platform_file.exists() {
+        platform_file
+    } else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        XcvrdError::Other(format!(
+            "failed to read {} for CPO detection: {e}",
+            path.display()
+        ))
+    })?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+        XcvrdError::Other(format!(
+            "failed to parse {} for CPO detection: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(val))
+}
+
 fn load_cpo_and_platform_json() -> Result<(Option<serde_json::Value>, Option<serde_json::Value>)> {
     let from_py = Python::attach(|py| -> PyResult<(Option<String>, Option<String>)> {
-        let Ok(device_info) = py.import("sonic_py_common.device_info") else {
-            return Ok((None, None));
+        let device_info = match py.import("sonic_py_common.device_info") {
+            Ok(m) => m,
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py) => {
+                return Ok((None, None));
+            }
+            Err(e) => return Err(e),
         };
         let json_mod = py.import("json")?;
 
@@ -65,7 +105,14 @@ fn load_cpo_and_platform_json() -> Result<(Option<serde_json::Value>, Option<ser
                         .call_method1("dumps", (obj,))?
                         .extract::<String>()?,
                 ),
-                _ => None,
+                Ok(_) => None,
+                Err(e)
+                    if e.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py)
+                        || e.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
             }
         } else {
             None
@@ -79,7 +126,14 @@ fn load_cpo_and_platform_json() -> Result<(Option<serde_json::Value>, Option<ser
                             .call_method1("dumps", (obj,))?
                             .extract::<String>()?,
                     ),
-                    _ => None,
+                    Ok(_) => None,
+                    Err(e)
+                        if e.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py)
+                            || e.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
                 }
             } else {
                 None
@@ -87,34 +141,47 @@ fn load_cpo_and_platform_json() -> Result<(Option<serde_json::Value>, Option<ser
 
         Ok((cpo_json, platform_json))
     })
-    .map_err(|e| XcvrdError::Bridge(e.to_string()))?;
+    .map_err(|e| XcvrdError::Bridge(format!("CPO metadata query failed: {e}")))?;
 
-    let cpo_val = from_py
-        .0
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .or_else(|| {
-            let v = crate::xcvrd_utilities::common::load_json_settings("cpo.json");
+    let cpo_val = match from_py.0 {
+        Some(s) => {
+            let v = serde_json::from_str::<serde_json::Value>(&s)
+                .map_err(|e| XcvrdError::Other(format!("invalid CPO metadata JSON: {e}")))?;
             if v.as_object().is_some_and(|m| !m.is_empty()) {
                 Some(v)
             } else {
                 None
             }
-        });
-    let platform_val = from_py
-        .1
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .or_else(|| {
-            if cpo_val.is_some() {
-                let v = crate::xcvrd_utilities::common::load_json_settings("platform.json");
-                if v.as_object().is_some_and(|m| !m.is_empty()) {
-                    Some(v)
-                } else {
-                    None
-                }
+        }
+        None => {
+            let dirs = crate::xcvrd_utilities::common::get_paths_to_platform_and_hwsku_dirs();
+            match load_json_file_checked("cpo.json", dirs)? {
+                Some(v) if v.as_object().is_some_and(|m| !m.is_empty()) => Some(v),
+                Some(_) | None => None,
+            }
+        }
+    };
+
+    let platform_val = match from_py.1 {
+        Some(s) => {
+            let v = serde_json::from_str::<serde_json::Value>(&s)
+                .map_err(|e| XcvrdError::Other(format!("invalid platform metadata JSON: {e}")))?;
+            if v.as_object().is_some_and(|m| !m.is_empty()) {
+                Some(v)
             } else {
                 None
             }
-        });
+        }
+        None if cpo_val.is_some() => {
+            let dirs = crate::xcvrd_utilities::common::get_paths_to_platform_and_hwsku_dirs();
+            match load_json_file_checked("platform.json", dirs)? {
+                Some(v) if v.as_object().is_some_and(|m| !m.is_empty()) => Some(v),
+                Some(_) | None => None,
+            }
+        }
+        None => None,
+    };
+
     Ok((cpo_val, platform_val))
 }
 
@@ -329,5 +396,127 @@ mod tests {
             cpo_ports_from_metadata(&[3, 1, 2], &cpo, None),
             vec![1, 2, 3]
         );
+    }
+
+    #[test]
+    fn load_json_file_checked_distinguishes_confirmed_absence_presence_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let plat = dir.path().join("platform");
+        let hwsku = dir.path().join("hwsku");
+        std::fs::create_dir_all(&plat).unwrap();
+        std::fs::create_dir_all(&hwsku).unwrap();
+        let dirs = Some((
+            plat.to_string_lossy().into_owned(),
+            hwsku.to_string_lossy().into_owned(),
+        ));
+
+        // Confirmed absence -> Ok(None)
+        assert_eq!(
+            load_json_file_checked("cpo.json", dirs.clone()).unwrap(),
+            None
+        );
+        assert_eq!(load_json_file_checked("cpo.json", None).unwrap(), None);
+
+        // Confirmed CPO presence -> Ok(Some(value))
+        let cpo_path = hwsku.join("cpo.json");
+        std::fs::write(&cpo_path, r#"{"devices": {"OE1": {"max_banks": 1}}}"#).unwrap();
+        let loaded = load_json_file_checked("cpo.json", dirs.clone()).unwrap();
+        assert!(loaded.is_some());
+        assert_eq!(
+            cpo_ports_from_metadata(&[1], loaded.as_ref().unwrap(), None),
+            vec![1]
+        );
+
+        // Indeterminate parse failure (malformed JSON) -> Err
+        std::fs::write(&cpo_path, "{not valid json").unwrap();
+        let err = load_json_file_checked("cpo.json", dirs.clone()).unwrap_err();
+        assert!(err.to_string().contains("failed to parse"));
+
+        // Indeterminate read failure (directory instead of regular file) -> Err
+        std::fs::remove_file(&cpo_path).unwrap();
+        std::fs::create_dir(&cpo_path).unwrap();
+        let err = load_json_file_checked("cpo.json", dirs).unwrap_err();
+        assert!(err.to_string().contains("failed to read"));
+    }
+
+    #[test]
+    fn detect_cpo_ports_propagates_python_get_cpo_data_error() {
+        let _py_guard = crate::hal::PY_SYS_MODULES_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Python::attach(|py| {
+            let sys_modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            let real_pkg = py.import("sonic_py_common").ok();
+            let real_device_info = py.import("sonic_py_common.device_info").ok();
+
+            let (patch, had_real_pkg) = if let Some(ref di) = real_device_info {
+                let p = py
+                    .import("unittest.mock")
+                    .unwrap()
+                    .getattr("patch")
+                    .unwrap()
+                    .getattr("object")
+                    .unwrap()
+                    .call1((
+                        di,
+                        "get_cpo_data",
+                        py.eval(
+                            pyo3::ffi::c_str!(
+                                "lambda: (_ for _ in ()).throw(RuntimeError('corrupt cpo metadata'))"
+                            ),
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                (p, true)
+            } else {
+                let pkg = pyo3::types::PyModule::new(py, "sonic_py_common").unwrap();
+                let module = pyo3::types::PyModule::from_code(
+                    py,
+                    pyo3::ffi::c_str!(
+                        r#"
+def get_cpo_data():
+    raise RuntimeError("corrupt cpo metadata")
+"#
+                    ),
+                    pyo3::ffi::c_str!("fake_device_info.py"),
+                    pyo3::ffi::c_str!("sonic_py_common.device_info"),
+                )
+                .unwrap();
+                pkg.setattr("device_info", &module).unwrap();
+                let overrides = pyo3::types::PyDict::new(py);
+                overrides.set_item("sonic_py_common", &pkg).unwrap();
+                overrides
+                    .set_item("sonic_py_common.device_info", &module)
+                    .unwrap();
+                let p = py
+                    .import("unittest.mock")
+                    .unwrap()
+                    .getattr("patch")
+                    .unwrap()
+                    .call_method1("dict", (&sys_modules, overrides))
+                    .unwrap();
+                (p, false)
+            };
+            let _ = (&real_pkg, had_real_pkg);
+            patch.call_method0("__enter__").unwrap();
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let err = detect_cpo_ports(&[1]).unwrap_err();
+                assert!(
+                    err.to_string().contains("CPO metadata query failed"),
+                    "unexpected error: {err}"
+                );
+            }));
+
+            patch
+                .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                .unwrap();
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+        });
     }
 }

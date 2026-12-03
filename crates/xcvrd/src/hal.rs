@@ -84,7 +84,9 @@ pub struct PlatformHal {
 impl PlatformHal {
     /// Import the plugin + build the chassis (see `env::open_platform`).
     pub fn new() -> Result<Self> {
-        Ok(Self::from_platform(Arc::new(crate::env::open_platform()?)))
+        Ok(Self::from_platform(Arc::new(crate::env::open_platform(
+            platform_provider::PlatformImpl::Pyo3,
+        )?)))
     }
 
     /// Adopt an already-opened shared platform provider.

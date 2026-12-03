@@ -81,6 +81,8 @@ pub type SffApiFactory = Box<dyn Fn(Box<dyn SfpHandle>) -> Option<Box<dyn SffApi
 // =====================================================================================
 
 // SFF-8636 lower-memory (page 00h) control registers — flat linear offset == byte offset.
+const SFF_ID_OFFSET: usize = 0; // 00h:00 Identifier (0x0C=QSFP, 0x0D=QSFP+, 0x11=QSFP28)
+const SFF8636_IDENTIFIERS: &[u8] = &[0x0C, 0x0D, 0x11];
 const SFF_TX_DISABLE_OFFSET: usize = 86; // 00h:86 Tx_Disable (1 bit / lane, lane1=bit0)
 const SFF_LPMODE_HP_CTRL_OFFSET: usize = 93; // 00h:93 Power/LPMode + High Power Class Enable
 const SFF_POWER_CLASS_OFFSET: usize = 129; // 00h:129 Extended Identifier (power class)
@@ -105,6 +107,22 @@ impl BridgeSffApi {
         BridgeSffApi { sfp }
     }
 
+    /// Construct a [`BridgeSffApi`] only when EEPROM byte 0 identifies an SFF-8636
+    /// module (QSFP `0x0C`, QSFP+ `0x0D`, or QSFP28 `0x11`). Non-SFF-8636 modules
+    /// (such as SFP/SFF-8472 `0x03`, whose A0h byte 86 is Vendor PN, not Tx_Disable)
+    /// return `None` so `SffManagerTask` skips them instead of writing SFF-8636 offsets.
+    pub fn try_new(sfp: Box<dyn SfpHandle>) -> Option<Self> {
+        let id = sfp
+            .read_eeprom(SFF_ID_OFFSET, 1)
+            .ok()
+            .flatten()
+            .and_then(|v| v.first().copied())?;
+        if !SFF8636_IDENTIFIERS.contains(&id) {
+            return None;
+        }
+        Some(BridgeSffApi { sfp })
+    }
+
     fn read_byte(&self, off: usize) -> Option<u8> {
         self.sfp
             .read_eeprom(off, 1)
@@ -115,6 +133,16 @@ impl BridgeSffApi {
 
     fn write_byte(&self, off: usize, byte: u8) -> bool {
         self.sfp.write_eeprom(off, &[byte]).unwrap_or(false)
+    }
+
+    /// True if byte 0 is unreadable (e.g. direct unit-test construction without seeding
+    /// byte 0) or is a recognized SFF-8636 identifier (QSFP/QSFP+/QSFP28). False when
+    /// byte 0 is explicitly a non-SFF-8636 identifier (e.g. SFP/SFF-8472 `0x03`).
+    fn is_sff8636_module(&self) -> bool {
+        match self.read_byte(SFF_ID_OFFSET) {
+            Some(id) => SFF8636_IDENTIFIERS.contains(&id),
+            None => true,
+        }
     }
 }
 
@@ -152,6 +180,9 @@ impl SffApi for BridgeSffApi {
     }
 
     fn get_tx_disable_support(&self) -> Option<bool> {
+        if !self.is_sff8636_module() {
+            return None;
+        }
         // 00h:195 bit4 = Tx_Disable implemented. Unreadable → not supported (skip).
         match self.read_byte(SFF_OPTIONS_OFFSET) {
             Some(b) => Some(b & 0x10 != 0),
@@ -160,6 +191,9 @@ impl SffApi for BridgeSffApi {
     }
 
     fn get_power_class(&self) -> Option<i64> {
+        if !self.is_sff8636_module() {
+            return None;
+        }
         // SFF-8636 §6.2.6 Extended Identifier (00h:129): bits 1:0 encode power classes
         // 5-7, bit2 (0x04) power class 8, bits 7:6 power classes 1-4.
         let b = self.read_byte(SFF_POWER_CLASS_OFFSET)?;
@@ -174,6 +208,9 @@ impl SffApi for BridgeSffApi {
     }
 
     fn set_high_power_class(&self, power_class: i64, enable: bool) -> Option<bool> {
+        if !self.is_sff8636_module() {
+            return None;
+        }
         // High Power Class Enable at 00h:93 bit2 (classes 5-7) / bit3 (class 8).
         let mut b = self.read_byte(SFF_LPMODE_HP_CTRL_OFFSET).unwrap_or(0);
         if enable {
@@ -188,7 +225,12 @@ impl SffApi for BridgeSffApi {
     }
 
     fn get_lpmode_support(&self) -> bool {
-        true
+        if !self.is_sff8636_module() {
+            return false;
+        }
+        // Mirror Python Sff8636Api.get_lpmode_support(): Power Class 1 modules do not
+        // support low-power mode (returns get_power_class() != 1).
+        self.get_power_class() != Some(1)
     }
 
     fn set_lpmode(&self, lpmode: bool) -> bool {
@@ -202,6 +244,9 @@ impl SffApi for BridgeSffApi {
     }
 
     fn get_tx_disable(&self) -> Option<Vec<bool>> {
+        if !self.is_sff8636_module() {
+            return None;
+        }
         let b = self.read_byte(SFF_TX_DISABLE_OFFSET)?;
         Some(
             (0..SFF_NUM_LANES)
@@ -211,6 +256,9 @@ impl SffApi for BridgeSffApi {
     }
 
     fn tx_disable_channel(&self, media_lanes_mask: u32, disable: bool) -> bool {
+        if !self.is_sff8636_module() {
+            return false;
+        }
         let mut b = self.read_byte(SFF_TX_DISABLE_OFFSET).unwrap_or(0);
         for lane in 0..SFF_NUM_LANES {
             if media_lanes_mask & (1 << lane) != 0 {
@@ -1528,6 +1576,90 @@ mod tests {
         assert!(
             plain_reads.load(Ordering::SeqCst) >= 1,
             "fallback used the aggregate"
+        );
+    }
+
+    #[test]
+    fn bridge_sff_api_skips_sfp_sff8472_modules_without_writing_byte_86() {
+        // SFP / SFF-8472 identifier = 0x03; A0h byte 86 is Vendor PN, NOT Tx_Disable.
+        let mock = MockSfp::present()
+            .with_eeprom(SFF_ID_OFFSET, 0x03)
+            .with_eeprom(SFF_OPTIONS_OFFSET, 0x10)
+            .with_eeprom(SFF_POWER_CLASS_OFFSET, 0xC0);
+        let writes = mock.eeprom_writes.clone();
+
+        // Factory constructor returns None for non-SFF-8636 identifiers.
+        assert!(BridgeSffApi::try_new(Box::new(mock.clone())).is_none());
+
+        // Even if constructed directly, SFF-8636 register ops refuse to write A0h byte 86.
+        let api = BridgeSffApi::new(Box::new(mock));
+        assert_eq!(api.get_tx_disable_support(), None);
+        assert_eq!(api.get_power_class(), None);
+        assert!(!api.get_lpmode_support());
+        assert!(!api.tx_disable_channel(0x0f, true));
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "SFF-8472 module must never receive an SFF-8636 A0h byte 86 write"
+        );
+    }
+
+    #[test]
+    fn bridge_sff_api_power_class_1_qsfp_disables_lpmode_support_and_skips_lpmode_write() {
+        // QSFP28 (0x11) with Power Class 1 (00h:129 = 0x00 -> bits 7:6 == 0 -> class 1)
+        // and Tx_Disable supported (00h:195 = 0x10).
+        let mock = MockSfp::present()
+            .with_eeprom(SFF_ID_OFFSET, 0x11)
+            .with_eeprom(SFF_OPTIONS_OFFSET, 0x10)
+            .with_eeprom(SFF_POWER_CLASS_OFFSET, 0x00);
+        let call_log = mock.call_log.clone();
+        let api = BridgeSffApi::try_new(Box::new(mock.clone())).expect("QSFP28 must be accepted");
+        assert_eq!(api.get_power_class(), Some(1));
+        assert!(
+            !api.get_lpmode_support(),
+            "Power Class 1 QSFP must report get_lpmode_support() == false"
+        );
+
+        // Drive SffManagerTask's insertion bring-up path and verify no lpmode write occurs.
+        let hal: Arc<dyn Hal> = Arc::new(MockHal::with_sfps(vec![mock]));
+        let th = Arc::new(XcvrTableHelper::with_mock_tables(&[String::new()]));
+        let factory: SffApiFactory =
+            Box::new(|sfp| BridgeSffApi::try_new(sfp).map(|a| Box::new(a) as Box<dyn SffApi>));
+        let mut task = SffManagerTask::new(vec![String::new()], hal, th, factory);
+        task.port_dict.insert(
+            "Ethernet0".to_string(),
+            SffPortInfo {
+                asic_id: 0,
+                index: Some(0),
+                subport: Some("0".to_string()),
+                lanes: Some(vec!["0".into(), "1".into(), "2".into(), "3".into()]),
+                host_tx_ready: Some("true".to_string()),
+                admin_status: Some("up".to_string()),
+                xcvr_type: Some("QSFP28".to_string()),
+                active_lanes: None,
+            },
+        );
+        task.process_ports_once(&AtomicBool::new(false));
+        assert!(
+            !call_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("lpmode")),
+            "Power Class 1 QSFP must skip lpmode write during bring-up"
+        );
+    }
+
+    #[test]
+    fn bridge_sff_api_power_class_gt1_qsfp28_supports_lpmode() {
+        // QSFP28 (0x11) with Power Class 4 (00h:129 = 0xC0 -> class 4 > 1).
+        let mock = MockSfp::present()
+            .with_eeprom(SFF_ID_OFFSET, 0x11)
+            .with_eeprom(SFF_POWER_CLASS_OFFSET, 0xC0);
+        let api = BridgeSffApi::try_new(Box::new(mock)).expect("QSFP28 must be accepted");
+        assert_eq!(api.get_power_class(), Some(4));
+        assert!(
+            api.get_lpmode_support(),
+            "Power Class >1 QSFP28 must report get_lpmode_support() == true"
         );
     }
 }

@@ -54,6 +54,11 @@ pub trait DbTable: Send + Sync {
     fn hdel(&self, key: &str, field: &str);
     /// `Table.getKeys()`.
     fn get_keys(&self) -> Vec<String>;
+    /// Fallible `Table.getKeys()`: distinguishes an empty table (`Ok(vec![])`) from a
+    /// Redis key-enumeration failure (`Err(_)`).
+    fn keys_checked(&self) -> Result<Vec<String>> {
+        Ok(self.get_keys())
+    }
     /// `Table.get_size()` - number of rows.
     fn get_size(&self) -> usize;
     /// `Table.get_size_for_key(key)` - number of fields in a row.
@@ -200,13 +205,17 @@ impl DbTable for RealDbTable {
     }
 
     fn get_keys(&self) -> Vec<String> {
-        match self.locked_table().get_keys() {
+        match self.keys_checked() {
             Ok(keys) => keys,
             Err(e) => {
                 log::error!("get keys for {} failed: {e}", self.table_name);
                 Vec::new()
             }
         }
+    }
+
+    fn keys_checked(&self) -> Result<Vec<String>> {
+        self.locked_table().get_keys().map_err(Into::into)
     }
 
     fn get_size(&self) -> usize {
