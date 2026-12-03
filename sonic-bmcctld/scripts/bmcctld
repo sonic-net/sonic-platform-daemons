@@ -382,6 +382,7 @@ POWER_VERIFY_POLL_INTERVAL_SECS = 5
 
 # Main-thread timing
 GRACEFUL_JOIN_SLICE_SECS = 1.0      # how often the main thread looks at the handshake thread
+STOP_JOIN_SECS = 5                  # daemon stop: wait for the event thread
 EVENT_LOOP_FAILURE_LIMIT = 30       # select() failures in a row before the daemon exits for a restart
 HANDSHAKE_JOIN_SECS = 1             # after a cancellation or the deadline, how long to wait for the handshake thread
 
@@ -481,6 +482,17 @@ class ActionQueue:
     def empty(self):
         with self._lock:
             return not any(self._lanes)
+
+    def notify_all(self):
+        with self._cond:
+            self._cond.notify_all()
+
+    def drain(self):
+        with self._lock:
+            items = [item for lane in self._lanes for item in lane]
+            for lane in self._lanes:
+                lane.clear()
+        return items
 
 
 class _StopFlag:
@@ -910,9 +922,25 @@ class SwitchHostController(EventLogger):
         Called only at daemon startup. OFFLINE overwrites only a POWERED_OFF or missing
         state: a state written before a platform call is no evidence that power was
         removed, and the guard trusts POWERED_OFF. A reading that is neither keeps the
-        state too.
+        state too. An operation record left open by the previous run is closed as
+        abandoned first.
         """
-        stale_state = self.get_db_power_state()
+        stale_state = NOT_AVAILABLE
+        result = self.host_state_table.get(HOST_STATE_KEY)
+        if result and result[0]:
+            entry = fvs_to_dict(result[1])
+            stale_state = entry.get(FIELD_DEVICE_POWER_STATE, NOT_AVAILABLE)
+            request_id = entry.get(FIELD_OP_REQUEST_ID, "-")
+            if request_id not in ("-", "") and entry.get(FIELD_OP_RESULT) in (None, "-"):
+                self.write_operation_terminal(
+                    request_id, entry.get(FIELD_OP_TRIGGER, "-"), OP_RESULT_ABANDONED, "-")
+                hint = ""
+                if stale_state in (SWITCH_HOST_POWERING_OFF, SWITCH_HOST_GRACEFUL_SHUTTING_DOWN):
+                    hint = "; the host may still be powered: a power-off must precede the next power-on"
+                self.log_warning(
+                    "OP_ABANDONED request_id={} stale_state={}{}".format(
+                        request_id, stale_state, hint))
+
         oper_status = self.get_oper_status()
         if oper_status == SWITCH_HOST_ONLINE:
             power_state = POWER_STATE_ON
@@ -1932,7 +1960,7 @@ class BmcctldDaemon(daemon_base.DaemonBase):
         detail = POWER_ON_BLOCK_REASON if op_result == OP_RESULT_OFF_LEAK_BLOCKED else op_result
         self._record_terminal(item, request_id, op_result, op_reason, detail)
         if op_result != OP_RESULT_ABANDONED:
-            # abandoned at daemon stop: a Rack Manager row stays IN_PROGRESS, as after a daemon death
+            # abandoned at daemon stop: a Rack Manager row stays IN_PROGRESS for the startup sweep
             self._fire(item.on_complete, request_id, success)
 
     # ---- guard ----
@@ -2072,6 +2100,24 @@ class BmcctldDaemon(daemon_base.DaemonBase):
 
     # ---- startup ----
 
+    def _rm_rows(self):
+        """(key, fields) for every Rack Manager command row."""
+        tbl = swsscommon.Table(self.event_handler.state_db, RACK_MANAGER_COMMAND_TABLE)
+        for key in tbl.getKeys():
+            result = tbl.get(key)
+            if result and result[0]:
+                yield key, fvs_to_dict(result[1])
+
+    def _sweep_stale_rm_rows(self):
+        """Close Rack Manager rows left IN_PROGRESS by a previous run (before the event thread starts)."""
+        for key, entry in self._rm_rows():
+            if entry.get(FIELD_STATUS, "") != CMD_STATUS_IN_PROGRESS:
+                continue
+            self._event_log.log_warning(
+                "STARTUP: Rack Manager command {} ({}) left IN_PROGRESS by a previous run; "
+                "marking FAILED/{}".format(key, entry.get(FIELD_COMMAND, "-"), OP_RESULT_ABANDONED))
+            self.event_handler._set_cmd_status(key, CMD_STATUS_FAILED, OP_RESULT_ABANDONED)
+
     def _startup_power_on(self):
         """Issue the automatic power-on in place, as one operation: recorded, gated and preemptible."""
         self._execute_action_item(ActionItem(ACTION_POWER_ON, "STARTUP"))
@@ -2092,6 +2138,11 @@ class BmcctldDaemon(daemon_base.DaemonBase):
             status = entry.get(FIELD_STATUS, "")
             if command in (CMD_POWER_ON, CMD_POWER_OFF, CMD_GRACEFUL_SHUT) and \
                status in (CMD_STATUS_IN_PROGRESS, CMD_STATUS_DONE):
+                return True
+            # A row that a previous run left IN_PROGRESS is closed as FAILED/ABANDONED
+            # by the startup sweep; it is the same directive.
+            if command in (CMD_POWER_ON, CMD_POWER_OFF, CMD_GRACEFUL_SHUT) and \
+               status == CMD_STATUS_FAILED and entry.get(FIELD_RESULT, "") == OP_RESULT_ABANDONED:
                 return True
         return False
 
@@ -2216,11 +2267,22 @@ class BmcctldDaemon(daemon_base.DaemonBase):
             if item is not None:
                 self._execute_action_item(item)
 
+    def _drain_on_stop(self):
+        """Log every request still queued at stop; none of them started.
+
+        A Rack Manager row stays IN_PROGRESS; the startup sweep closes it as abandoned.
+        """
+        for item in self.action_queue.drain():
+            self._event_log.log_notice(
+                "Request abandoned at daemon stop: action={} trigger={} (not started)".format(
+                    item.action, item.event_desc))
+
     def run(self):
         """
         Called once by the main loop.  Startup flow:
 
           1. Sync HOST_STATE from live oper_status and seed CONFIG dedup state.
+             Close Rack Manager rows a previous run left IN_PROGRESS.
           2. Start the BmcEventHandler thread (CLI admin up/down, Rack Manager, leaks).
           3. If Switch-Host is already ONLINE: skip boot power-on sequence.
           4. Non-liquid-cooled + OFFLINE + admin_status=up: power on immediately.
@@ -2242,6 +2304,7 @@ class BmcctldDaemon(daemon_base.DaemonBase):
         # replays can enqueue ACTION_POWER_ON before the action loop is ready.
         self.controller.init_host_state()
         self.event_handler.seed_chassis_module_admin_status()
+        self._sweep_stale_rm_rows()
 
         # Start the event thread — it handles CLI admin up/down commands
         # (CHASSIS_MODULE admin_status) regardless of cooling type.
@@ -2251,7 +2314,17 @@ class BmcctldDaemon(daemon_base.DaemonBase):
             name="bmcctld-events",
         )
         event_thread.start()
+        try:
+            return self._startup_then_action_loop()
+        finally:
+            try:
+                self.deinit()
+            finally:
+                event_thread.join(timeout=STOP_JOIN_SECS)
+                self._drain_on_stop()
 
+    def _startup_then_action_loop(self):
+        """The part of run() that runs while the event thread is alive."""
         # If Switch-Host is already ONLINE (daemon restart), skip the boot
         # sequence entirely and go straight to the action loop.
         if self.controller.get_oper_status() == SWITCH_HOST_ONLINE:
@@ -2274,16 +2347,15 @@ class BmcctldDaemon(daemon_base.DaemonBase):
             # leaks/alerts, then power on if safe.
             self._initial_power_on_sequence()
             if self.stop_event.is_set():
-                event_thread.join(timeout=5)
                 return False
 
         self._run_action_loop()
-        event_thread.join(timeout=5)
         return False
 
     def deinit(self):
         self.log_notice("bmcctld shutting down")
         self.stop_event.set()
+        self.action_queue.notify_all()
 
 
 # ============================================================
@@ -2298,7 +2370,6 @@ def main():
         pass
 
     daemon.log_info("Shutting down with exit code {}...".format(exit_code))
-    daemon.deinit()
     return exit_code
 
 

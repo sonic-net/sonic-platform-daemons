@@ -110,16 +110,6 @@ def _dequeue_item(action_queue):
     return action_queue.get(timeout=0)
 
 
-def _drain_queue(action_queue):
-    """Every queued item, in the order the main thread would serve it."""
-    items = []
-    while True:
-        item = action_queue.get(timeout=0)
-        if item is None:
-            return items
-        items.append(item)
-
-
 def _make_daemon(chassis, admin_status=None, power_on_delay=0):
     with patch('sonic_platform.platform.Platform') as mock_platform:
         mock_platform.return_value.get_chassis.return_value = chassis
@@ -480,16 +470,17 @@ class TestSwitchHostController:
         ("before_terminal_record", bmcctld.SWITCH_HOST_POWERING_OFF,
          MockModule.MODULE_STATUS_OFFLINE, "-", "-"),
     ])
-    def test_an_open_operation_is_not_resumed_on_startup(
-            self, chassis, death_point, stale_state, live_status, op_result, stale_reason):
+    @pytest.mark.parametrize("request_id", [TEST_UUID1, TEST_UUID4, TEST_REQUEST_ID])
+    def test_stale_operation_is_abandoned_on_startup(
+            self, chassis, death_point, stale_state, live_status, op_result,
+            stale_reason, request_id):
         # The three death points of the design's handshake leave the same BMC-side state: the
-        # host's progress is invisible to a restarted daemon. Nothing is resumed or repeated,
-        # and the record of the dead operation is left as it was.
+        # host's progress is invisible to a restarted daemon, which is the point of the record.
         retained_state = Table("STATE_DB", bmcctld.HOST_STATE_TABLE)
         fields = [
             (bmcctld.FIELD_DEVICE_POWER_STATE, stale_state),
             (bmcctld.FIELD_DEVICE_STATUS, bmcctld.SWITCH_HOST_ONLINE),
-            (bmcctld.FIELD_OP_REQUEST_ID, TEST_REQUEST_ID),
+            (bmcctld.FIELD_OP_REQUEST_ID, request_id),
             (bmcctld.FIELD_OP_TRIGGER, death_point),
             (bmcctld.FIELD_OP_REASON, stale_reason),
         ]
@@ -522,14 +513,50 @@ class TestSwitchHostController:
             expected_power_state = stale_state
         assert state[bmcctld.FIELD_DEVICE_POWER_STATE] == expected_power_state
         assert state[bmcctld.FIELD_DEVICE_STATUS] == str(live_status).upper()
-        assert state[bmcctld.FIELD_OP_REQUEST_ID] == TEST_REQUEST_ID
+        assert state[bmcctld.FIELD_OP_REQUEST_ID] == request_id
         assert state[bmcctld.FIELD_OP_TRIGGER] == death_point
-        assert state.get(bmcctld.FIELD_OP_RESULT) == op_result
-        assert state[bmcctld.FIELD_OP_REASON] == stale_reason
-        fresh_daemon.controller.log_warning.assert_not_called()
+        assert state[bmcctld.FIELD_OP_RESULT] == bmcctld.OP_RESULT_ABANDONED
+        assert state[bmcctld.FIELD_OP_REASON] == "-"
+        hint = ("; the host may still be powered: a power-off must precede the next power-on"
+                if stale_state in (bmcctld.SWITCH_HOST_POWERING_OFF,
+                                   bmcctld.SWITCH_HOST_GRACEFUL_SHUTTING_DOWN) else "")
+        fresh_daemon.controller.log_warning.assert_called_once_with(
+            "OP_ABANDONED request_id={} stale_state={}{}".format(request_id, stale_state, hint))
         assert fresh_daemon.action_queue.empty()
         chassis.switch_host.set_admin_state.assert_not_called()
         chassis.switch_host.do_power_cycle.assert_not_called()
+
+    @pytest.mark.parametrize("request_id", ["-", ""])
+    def test_invalid_request_id_is_not_abandoned(
+            self, chassis, controller, request_id):
+        controller.host_state_table.set(
+            bmcctld.HOST_STATE_KEY, FieldValuePairs([
+                (bmcctld.FIELD_DEVICE_POWER_STATE,
+                 bmcctld.SWITCH_HOST_POWERING_OFF),
+                (bmcctld.FIELD_OP_REQUEST_ID, request_id),
+                (bmcctld.FIELD_OP_RESULT, "-"),
+            ]))
+        controller.init_host_state()
+        state = dict(controller.host_state_table.get(
+            bmcctld.HOST_STATE_KEY)[1])
+        assert state[bmcctld.FIELD_OP_RESULT] == "-"
+        controller.log_warning.assert_not_called()
+
+    def test_terminal_operation_is_not_rewritten(self, controller):
+        controller.host_state_table.set(
+            bmcctld.HOST_STATE_KEY, FieldValuePairs([
+                (bmcctld.FIELD_DEVICE_POWER_STATE,
+                 bmcctld.SWITCH_HOST_POWERING_OFF),
+                (bmcctld.FIELD_OP_REQUEST_ID, TEST_UUID4),
+                (bmcctld.FIELD_OP_RESULT, bmcctld.OP_RESULT_POWER_OFF_FAILED),
+                (bmcctld.FIELD_OP_REASON, "-"),
+            ]))
+        controller.init_host_state()
+        state = dict(controller.host_state_table.get(
+            bmcctld.HOST_STATE_KEY)[1])
+        assert state[bmcctld.FIELD_OP_RESULT] == \
+            bmcctld.OP_RESULT_POWER_OFF_FAILED
+        controller.log_warning.assert_not_called()
 
     # -- _verify_oper_status tests --
 
@@ -2907,6 +2934,14 @@ class TestActionQueue:
         assert not thread.is_alive()
         assert waited and waited[0] < 1
 
+    def test_drain_returns_the_lanes_in_order_and_empties_the_queue(self):
+        q = bmcctld.ActionQueue()
+        q.put(_make_item(bmcctld.ACTION_POWER_ON, "n1"))
+        q.put(_make_item(bmcctld.ACTION_GRACEFUL_SHUTDOWN, "s1"))
+        q.put(_make_item(bmcctld.ACTION_POWER_OFF, "u1"))
+        assert [item.event_desc for item in q.drain()] == ["u1", "s1", "n1"]
+        assert q.empty()
+        assert q.pending_through(bmcctld.ActionQueue.LANE_POWER_OFF) is False
 
 class TestOpCancel:
 
@@ -3809,13 +3844,14 @@ class TestGracefulThread:
                    if c.args[0].startswith("Graceful handshake")]
         assert notices == []
         assert _host_state(daemon)[bmcctld.FIELD_DEVICE_POWER_STATE] == bmcctld.POWER_STATE_OFF
-        assert [item.event_desc for item in _drain_queue(daemon.action_queue)] == ["later", "later2"]
+        assert [item.event_desc for item in daemon.action_queue.drain()] == ["later", "later2"]
 
     def test_stop_during_the_handshake_abandons_it_and_closes_the_channel(self, chassis):
         daemon = _graceful_daemon(chassis)
 
         def stop_daemon():
             daemon.stop_event.set()
+            daemon.action_queue.notify_all()
 
         requester = BlockingRequester(on_first_poll=stop_daemon)
         daemon.gnoi_requester_factory = MagicMock(return_value=requester)
@@ -5396,6 +5432,25 @@ class TestBmcctldDaemonInitialSequence:
         with patch('bmcctld.swsscommon.Table', return_value=tbl):
             assert daemon._rack_mgr_power_cmd_executed() is False
 
+    @pytest.mark.parametrize("command, expected", [
+        (bmcctld.CMD_POWER_ON, True),
+        (bmcctld.CMD_POWER_OFF, True),
+        (bmcctld.CMD_GRACEFUL_SHUT, True),
+        (bmcctld.CMD_POWER_CYCLE, False),
+    ])
+    def test_rack_mgr_power_cmd_executed_counts_a_row_the_sweep_closed(self, chassis, command, expected):
+        """A row that a previous run left IN_PROGRESS is FAILED/ABANDONED after the
+        startup sweep. It counts as it did while it was IN_PROGRESS."""
+        daemon = self._make_daemon(chassis)
+        daemon._event_log = MagicMock()
+        _set_rm_row("CMD_1", command, bmcctld.CMD_STATUS_IN_PROGRESS)
+        assert daemon._rack_mgr_power_cmd_executed() is expected
+        daemon._sweep_stale_rm_rows()
+        row = _rm_row(daemon, "CMD_1")
+        assert (row[bmcctld.FIELD_STATUS], row[bmcctld.FIELD_RESULT]) == (
+            bmcctld.CMD_STATUS_FAILED, bmcctld.OP_RESULT_ABANDONED)
+        assert daemon._rack_mgr_power_cmd_executed() is expected
+
     @pytest.mark.parametrize("command", [
         bmcctld.CMD_POWER_ON, bmcctld.CMD_POWER_OFF, bmcctld.CMD_GRACEFUL_SHUT])
     def test_rack_mgr_power_cmd_executed_ignores_a_command_that_failed(self, chassis, command):
@@ -5403,29 +5458,30 @@ class TestBmcctldDaemonInitialSequence:
         _set_rm_row("CMD_1", command, bmcctld.CMD_STATUS_FAILED, "ERROR")
         assert daemon._rack_mgr_power_cmd_executed() is False
 
-    def test_rack_mgr_power_cmd_executed_ignores_a_power_cycle_in_progress(self, chassis):
-        daemon = self._make_daemon(chassis)
-        _set_rm_row("CMD_1", bmcctld.CMD_POWER_CYCLE, bmcctld.CMD_STATUS_IN_PROGRESS)
-        assert daemon._rack_mgr_power_cmd_executed() is False
-
-    def test_rack_mgr_power_cmd_executed_ignores_a_row_without_status(self, chassis):
-        daemon = self._make_daemon(chassis)
-        _rm_table().set("CMD_NEW", FieldValuePairs([(bmcctld.FIELD_COMMAND, bmcctld.CMD_POWER_ON)]))
-        assert daemon._rack_mgr_power_cmd_executed() is False
-
     @pytest.mark.parametrize("command", [
         bmcctld.CMD_POWER_OFF, bmcctld.CMD_GRACEFUL_SHUT, bmcctld.CMD_POWER_ON])
     def test_command_left_in_progress_by_a_previous_run_holds_the_startup_power_on(self, chassis, command):
-        """The boot sequence does not rewrite an IN_PROGRESS row, and the row holds
-        the automatic power-on."""
+        """The startup sweep rewrites the row before the sequence reads it; the
+        automatic power-on is held as it is for an IN_PROGRESS row."""
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_OFFLINE)
         daemon = self._make_daemon(chassis)
         daemon._event_log = MagicMock()
         daemon.controller.power_on = MagicMock()
         _set_rm_row("CMD_1", command, bmcctld.CMD_STATUS_IN_PROGRESS)
+        daemon._sweep_stale_rm_rows()
         daemon._initial_power_on_sequence()
         daemon.controller.power_on.assert_not_called()
-        assert _rm_row(daemon, "CMD_1")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
+
+    def test_sweep_leaves_failed_and_statusless_rows_alone(self, chassis):
+        daemon = _make_daemon(chassis)
+        _set_rm_row("CMD_FAILED", bmcctld.CMD_POWER_OFF, bmcctld.CMD_STATUS_FAILED, "ERROR")
+        _rm_table().set("CMD_NEW", FieldValuePairs([(bmcctld.FIELD_COMMAND, bmcctld.CMD_POWER_ON)]))
+        daemon._sweep_stale_rm_rows()
+        failed = _rm_row(daemon, "CMD_FAILED")
+        assert (failed[bmcctld.FIELD_STATUS], failed[bmcctld.FIELD_RESULT]) == (
+            bmcctld.CMD_STATUS_FAILED, "ERROR")
+        assert _rm_row(daemon, "CMD_NEW") == {bmcctld.FIELD_COMMAND: bmcctld.CMD_POWER_ON}
+        assert daemon._rack_mgr_power_cmd_executed() is False
 
     def test_cold_boot_applies_power_on_delay(self, chassis):
         chassis.set_reboot_cause(bmcctld.ChassisBase.REBOOT_CAUSE_POWER_LOSS)
@@ -5478,20 +5534,9 @@ class TestBmcctldDaemonRun:
             daemon.stop_event.wait(5)
         return run_event_loop
 
-    def _stop_after(self, daemon, loop_body=None):
-        """An action-loop stand-in. The real loop returns only once the stop flag is set."""
-        def run_action_loop():
-            try:
-                if loop_body is not None:
-                    loop_body()
-            finally:
-                daemon.stop_event.set()
-        return MagicMock(side_effect=run_action_loop)
-
     def _drain_instead_of_loop(self, daemon):
         drained = []
-        daemon._run_action_loop = self._stop_after(
-            daemon, lambda: drained.extend(_drain_queue(daemon.action_queue)))
+        daemon._run_action_loop = MagicMock(side_effect=lambda: drained.extend(daemon.action_queue.drain()))
         return drained
 
     def test_run_not_liquid_cooled_powers_on_immediately(self, chassis):
@@ -5508,7 +5553,7 @@ class TestBmcctldDaemonRun:
             return real_set_admin_state(up)
 
         chassis.switch_host.set_admin_state = MagicMock(side_effect=set_admin_state)
-        daemon._run_action_loop = self._stop_after(daemon, lambda: order.append("action loop"))
+        daemon._run_action_loop = MagicMock(side_effect=lambda: order.append("action loop"))
         assert daemon.run() is False
         assert order == [("platform call", True), "action loop"]
         assert daemon.action_queue.empty()
@@ -5619,7 +5664,6 @@ class TestBmcctldDaemonRun:
         assert daemon.run() is False
         daemon._initial_power_on_sequence.assert_called_once()
         daemon._run_action_loop.assert_not_called()
-        assert not [t for t in threading.enumerate() if t.name == "bmcctld-events"]
 
     def test_run_prepares_records_before_the_event_thread_starts(self, chassis):
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
@@ -5628,41 +5672,27 @@ class TestBmcctldDaemonRun:
         order = []
         daemon.controller.init_host_state = MagicMock(side_effect=lambda: order.append("init_host_state"))
         daemon.event_handler.seed_chassis_module_admin_status = MagicMock(side_effect=lambda: order.append("seed"))
+        daemon._sweep_stale_rm_rows = MagicMock(side_effect=lambda: order.append("sweep"))
         idle = self._idle_event_loop(daemon)
         daemon.event_handler.run_event_loop = lambda: (order.append("event_loop"), idle())
         self._drain_instead_of_loop(daemon)
         daemon.run()
-        assert order == ["init_host_state", "seed", "event_loop"]
+        assert order == ["init_host_state", "seed", "sweep", "event_loop"]
 
-    def test_run_neither_closes_nor_retries_a_row_left_in_progress(self, chassis):
-        """The subscription replays every row at start. A row that a previous run left
-        IN_PROGRESS stays as it is and is not queued again; only a PENDING row is admitted."""
+    def test_run_sweeps_rows_a_previous_run_left_in_progress(self, chassis):
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
         daemon = self._make_daemon(chassis)
-        rows = {
-            "CMD_OLD": (bmcctld.CMD_GRACEFUL_SHUT, bmcctld.CMD_STATUS_IN_PROGRESS),
-            "CMD_DONE": (bmcctld.CMD_POWER_OFF, bmcctld.CMD_STATUS_DONE),
-            "CMD_NEW": (bmcctld.CMD_POWER_ON, bmcctld.CMD_STATUS_PENDING),
-        }
-        for key, (command, status) in rows.items():
-            _set_rm_row(key, command, status)
+        _set_rm_row("CMD_OLD", bmcctld.CMD_GRACEFUL_SHUT, bmcctld.CMD_STATUS_IN_PROGRESS)
+        _set_rm_row("CMD_DONE", bmcctld.CMD_POWER_ON, bmcctld.CMD_STATUS_DONE, "SUCCESS")
+        _set_rm_row("CMD_NEW", bmcctld.CMD_POWER_ON, bmcctld.CMD_STATUS_PENDING)
         daemon.event_handler.run_event_loop = self._idle_event_loop(daemon)
-        queued = []
-
-        def replay_then_drain():
-            for key, (command, status) in rows.items():
-                daemon.event_handler._handle_rack_mgr_command(key, {
-                    bmcctld.FIELD_COMMAND: command, bmcctld.FIELD_STATUS: status})
-            queued.extend(_drain_queue(daemon.action_queue))
-
-        daemon._run_action_loop = self._stop_after(daemon, replay_then_drain)
-        assert daemon.run() is False
-        assert [item.event_desc for item in queued] == ["RACK_MGR_CMD:POWER_ON"]
-        assert _rm_row(daemon, "CMD_OLD") == {
-            bmcctld.FIELD_COMMAND: bmcctld.CMD_GRACEFUL_SHUT,
-            bmcctld.FIELD_STATUS: bmcctld.CMD_STATUS_IN_PROGRESS}
+        self._drain_instead_of_loop(daemon)
+        daemon.run()
+        old = _rm_row(daemon, "CMD_OLD")
+        assert (old[bmcctld.FIELD_STATUS], old[bmcctld.FIELD_RESULT]) == (
+            bmcctld.CMD_STATUS_FAILED, bmcctld.OP_RESULT_ABANDONED)
         assert _rm_row(daemon, "CMD_DONE")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_DONE
-        assert _rm_row(daemon, "CMD_NEW")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
+        assert _rm_row(daemon, "CMD_NEW")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_PENDING
 
     def test_run_serves_a_pending_removal_row_after_the_startup_power_on(self, chassis):
         """A Rack Manager power-off that is still PENDING in Redis when the automatic
@@ -5683,7 +5713,7 @@ class TestBmcctldDaemonRun:
             })
             daemon._execute_action_item(_dequeue_item(daemon.action_queue))
 
-        daemon._run_action_loop = self._stop_after(daemon, replay_then_serve)
+        daemon._run_action_loop = MagicMock(side_effect=replay_then_serve)
         assert daemon.run() is False
         assert [c.args[0] for c in set_admin_state.call_args_list] == [True, False]
         assert chassis.switch_host.get_oper_status() == MockModule.MODULE_STATUS_OFFLINE
@@ -5695,8 +5725,8 @@ class TestBmcctldDaemonRun:
         bmcctld.CMD_POWER_OFF, bmcctld.CMD_GRACEFUL_SHUT, bmcctld.CMD_POWER_ON])
     def test_run_liquid_cooled_holds_the_power_on_for_a_command_a_previous_run_left_in_progress(
             self, chassis, command):
-        """The row is still IN_PROGRESS when the boot sequence reads it, and it holds
-        the automatic power-on."""
+        """run() sweeps the row to FAILED/ABANDONED before the boot sequence reads it.
+        The automatic power-on is held, as it was while the row read IN_PROGRESS."""
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_OFFLINE)
         chassis.set_liquid_cooled(True)
         daemon = self._make_daemon(chassis)
@@ -5705,7 +5735,9 @@ class TestBmcctldDaemonRun:
         daemon.controller.power_on = MagicMock()
         self._drain_instead_of_loop(daemon)
         daemon.run()
-        assert _rm_row(daemon, "CMD_OLD")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
+        row = _rm_row(daemon, "CMD_OLD")
+        assert (row[bmcctld.FIELD_STATUS], row[bmcctld.FIELD_RESULT]) == (
+            bmcctld.CMD_STATUS_FAILED, bmcctld.OP_RESULT_ABANDONED)
         daemon.controller.power_on.assert_not_called()
 
     def test_run_does_not_wait_for_the_subscription_replay(self, chassis):
@@ -5721,13 +5753,14 @@ class TestBmcctldDaemonRun:
         daemon.controller.power_on.assert_called_once()
         assert drained == []
 
-    def test_stop_during_a_graceful_abandons_it_and_starts_nothing_queued(self, chassis):
+    def test_stop_during_a_graceful_abandons_it_and_drains_the_queue(self, chassis):
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
         daemon = self._make_daemon(chassis)
         daemon.policy_reader.get_graceful_shutdown_timeout = MagicMock(return_value=60)
 
         def stop_daemon():
             daemon.stop_event.set()
+            daemon.action_queue.notify_all()
 
         requester = BlockingRequester(on_first_poll=stop_daemon)
         daemon.gnoi_requester_factory = MagicMock(return_value=requester)
@@ -5751,28 +5784,23 @@ class TestBmcctldDaemonRun:
         state = _host_state(daemon)
         assert state[bmcctld.FIELD_OP_RESULT] == bmcctld.OP_RESULT_ABANDONED
         assert state[bmcctld.FIELD_OP_TRIGGER] == "RACK_MGR_CMD:GRACEFUL_SHUT"
-        assert [item.event_desc for item in _drain_queue(daemon.action_queue)] == ["RACK_MGR_CMD:POWER_ON"]
+        daemon._event_log.log_notice.assert_any_call(
+            "Request abandoned at daemon stop: action=power_on trigger=RACK_MGR_CMD:POWER_ON (not started)")
+        assert daemon.action_queue.empty()
         assert not [t for t in threading.enumerate()
                     if t.name in ("bmcctld-events", "bmcctld-graceful")]
 
-    def test_failure_after_the_event_thread_started_leaves_run_at_once(self, chassis):
-        """run() does not catch it: the process ends and its supervisor starts it again."""
+    def test_run_cleans_up_when_the_action_loop_raises(self, chassis):
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
         daemon = self._make_daemon(chassis)
         daemon.event_handler.run_event_loop = self._idle_event_loop(daemon)
         daemon._run_action_loop = MagicMock(side_effect=RuntimeError("action loop failed"))
         callback = MagicMock()
         daemon.action_queue.put(_make_item(bmcctld.ACTION_POWER_ON, "late", callback=callback))
-        try:
-            with pytest.raises(RuntimeError, match="action loop failed"):
-                daemon.run()
-            assert not daemon.stop_event.is_set()
-            callback.assert_not_called()
-        finally:
-            # the test owns the event thread that run() left behind
-            daemon.stop_event.set()
-            for thread in [t for t in threading.enumerate() if t.name == "bmcctld-events"]:
-                thread.join(2)
+        with pytest.raises(RuntimeError, match="action loop failed"):
+            daemon.run()
+        assert daemon.stop_event.is_set()
+        callback.assert_not_called()
         assert not [t for t in threading.enumerate() if t.name == "bmcctld-events"]
 
     @pytest.mark.parametrize("failure", ["init", "seed"])
@@ -5796,21 +5824,13 @@ class TestBmcctldDaemonRun:
         daemon = self._make_daemon(chassis)
         daemon.event_handler.run_event_loop = self._idle_event_loop(daemon)
         daemon.stop_event.set()
-        daemon.deinit = MagicMock(wraps=daemon.deinit)
         monkeypatch.setattr(bmcctld, "BmcctldDaemon", MagicMock(return_value=daemon))
         assert bmcctld.main() == bmcctld.exit_code
-        daemon.deinit.assert_called_once()
 
-    def test_deinit_sets_the_stop_flag(self, chassis):
-        daemon = self._make_daemon(chassis)
-        assert not daemon.stop_event.is_set()
-        daemon.deinit()
-        assert daemon.stop_event.is_set()
-
-    def test_stop_leaves_rack_rows_in_progress_and_the_next_start_keeps_them(self, chassis):
+    def test_stop_leaves_rack_rows_in_progress_and_the_next_start_sweeps_them(self, chassis):
         """A daemon stop writes no Rack Manager row. The running command, a queued one
-        and one admitted after the stop stay IN_PROGRESS, also across the next start, so
-        the check for the automatic power-on still counts an abandoned removal."""
+        and one admitted after the stop stay IN_PROGRESS; the next start closes them as
+        FAILED/ABANDONED, so an abandoned removal still holds the automatic power-on back."""
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
         daemon = self._make_daemon(chassis)
         daemon.policy_reader.get_graceful_shutdown_timeout = MagicMock(return_value=60)
@@ -5824,6 +5844,7 @@ class TestBmcctldDaemonRun:
 
         def stop_daemon():
             daemon.stop_event.set()
+            daemon.action_queue.notify_all()
             admit("CMD_LATE", bmcctld.CMD_POWER_CYCLE)
 
         def admit_two_commands():
@@ -5840,16 +5861,17 @@ class TestBmcctldDaemonRun:
         assert daemon.run() is False
 
         set_admin_state.assert_not_called()
+        assert daemon.action_queue.empty()
         assert _host_state(daemon)[bmcctld.FIELD_OP_RESULT] == bmcctld.OP_RESULT_ABANDONED
         for key in keys:
             assert _rm_row(daemon, key)[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
 
         restarted = self._make_daemon(chassis)
-        restarted.event_handler.run_event_loop = self._idle_event_loop(restarted)
-        self._drain_instead_of_loop(restarted)
-        assert restarted.run() is False
+        restarted._sweep_stale_rm_rows()
         for key in keys:
-            assert _rm_row(restarted, key)[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
+            row = _rm_row(restarted, key)
+            assert (row[bmcctld.FIELD_STATUS], row[bmcctld.FIELD_RESULT]) == (
+                bmcctld.CMD_STATUS_FAILED, bmcctld.OP_RESULT_ABANDONED)
         assert restarted._rack_mgr_power_cmd_executed() is True
 
 
