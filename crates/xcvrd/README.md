@@ -17,9 +17,10 @@ shutdown plumbing, and Python-vs-Rust parity testing.
   - `--platform-api <pyo3|native>` (default: `pyo3`) selects the
     `platform-provider` backend, matching the other PMON Rust daemons so
     supervisord templates can pass `--platform-api` uniformly.
-  - `XCVRD_LEGACY_STATUS_TABLE=1` enables mirroring SW status fields into the
-    legacy `TRANSCEIVER_STATUS` table alongside `TRANSCEIVER_STATUS_SW` when
-    needed for older consumers.
+  - `XCVRD_LEGACY_STATUS_TABLE=1` redirects software-status writes from
+    `TRANSCEIVER_STATUS_SW` to the legacy `TRANSCEIVER_STATUS` table (it does
+    not mirror writes to both tables — `TRANSCEIVER_STATUS_SW` is not updated
+    in this mode).
   - **Startup Setup Retry:** Transient boot setup failures (e.g., Redis or
     platform bridge temporarily unavailable before the daemon comes up) are
     retried every 3 seconds until either startup succeeds or a shutdown signal
