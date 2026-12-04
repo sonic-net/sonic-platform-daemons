@@ -236,15 +236,12 @@ mod tests {
     }
 
     impl PlatformApi for FakePlatform {
-        fn get_chassis_info(
-            &mut self,
-            _cols: ChassisInfoCols,
-        ) -> Result<ChassisInfo, PlatformError> {
+        fn get_chassis_info(&self, _cols: ChassisInfoCols) -> Result<ChassisInfo, PlatformError> {
             Ok(ChassisInfo::default())
         }
 
         fn get_thermals(
-            &mut self,
+            &self,
             _cols: ThermalInfoCols,
             _skip: &[DeviceKey],
         ) -> Result<Vec<ThermalInfo>, PlatformError> {
@@ -264,7 +261,7 @@ mod tests {
         }
 
         fn get_fan_drawers(
-            &mut self,
+            &self,
             _cols: FanDrawerInfoCols,
         ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
             if _cols != FanDrawerInfoCols::STATUS_LED {
@@ -283,7 +280,7 @@ mod tests {
         }
 
         fn get_fans(
-            &mut self,
+            &self,
             _cols: FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
@@ -291,18 +288,18 @@ mod tests {
         }
 
         fn set_fan_led(
-            &mut self,
+            &self,
             _: &platform_api::DeviceKey,
             _: platform_api::LedColor,
         ) -> Result<Option<bool>, PlatformError> {
             Ok(Some(true))
         }
 
-        fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+        fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
             panic!("the telemetry handle must not read policy intervals")
         }
 
-        fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
+        fn tm_run_policy(&self) -> Result<(), PlatformError> {
             panic!("the telemetry handle must not execute policy")
         }
     }
@@ -518,13 +515,13 @@ mod tests {
         }
         impl PlatformApi for SlowPlatform {
             fn get_chassis_info(
-                &mut self,
+                &self,
                 cols: ChassisInfoCols,
             ) -> Result<ChassisInfo, PlatformError> {
                 self.inner.get_chassis_info(cols)
             }
             fn get_thermals(
-                &mut self,
+                &self,
                 cols: ThermalInfoCols,
                 skip: &[DeviceKey],
             ) -> Result<Vec<ThermalInfo>, PlatformError> {
@@ -532,29 +529,29 @@ mod tests {
                 self.inner.get_thermals(cols, skip)
             }
             fn get_fan_drawers(
-                &mut self,
+                &self,
                 cols: FanDrawerInfoCols,
             ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
                 self.inner.get_fan_drawers(cols)
             }
             fn get_fans(
-                &mut self,
+                &self,
                 cols: FanInfoCols,
                 absorb: bool,
             ) -> Result<Vec<FanInfo>, PlatformError> {
                 self.inner.get_fans(cols, absorb)
             }
             fn set_fan_led(
-                &mut self,
+                &self,
                 a: &platform_api::DeviceKey,
                 c: platform_api::LedColor,
             ) -> Result<Option<bool>, PlatformError> {
                 self.inner.set_fan_led(a, c)
             }
-            fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+            fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
                 self.inner.tm_get_interval()
             }
-            fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
+            fn tm_run_policy(&self) -> Result<(), PlatformError> {
                 self.inner.tm_run_policy()
             }
         }

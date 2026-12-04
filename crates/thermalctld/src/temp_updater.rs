@@ -690,7 +690,7 @@ mod tests {
 
     impl platform_api::PlatformApi for FakePlatform {
         fn get_chassis_info(
-            &mut self,
+            &self,
             _cols: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, platform_api::PlatformError> {
             Ok(platform_api::ChassisInfo {
@@ -702,7 +702,7 @@ mod tests {
             })
         }
         fn get_thermals(
-            &mut self,
+            &self,
             _cols: ThermalInfoCols,
             skip: &[DeviceKey],
         ) -> Result<Vec<ThermalInfo>, platform_api::PlatformError> {
@@ -719,20 +719,20 @@ mod tests {
                 .collect())
         }
         fn get_fan_drawers(
-            &mut self,
+            &self,
             _cols: FanDrawerInfoCols,
         ) -> Result<Vec<platform_api::FanDrawerInfo>, platform_api::PlatformError> {
             Ok(Vec::new())
         }
         fn get_fans(
-            &mut self,
+            &self,
             _cols: platform_api::FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<platform_api::FanInfo>, platform_api::PlatformError> {
             Ok(Vec::new())
         }
         fn set_fan_led(
-            &mut self,
+            &self,
             _: &platform_api::DeviceKey,
             _: platform_api::LedColor,
         ) -> Result<Option<bool>, platform_api::PlatformError> {
@@ -1004,16 +1004,16 @@ mod tests {
     /// A platform that remembers what it was asked to skip.
     struct Recording {
         thermals: Vec<ThermalInfo>,
-        skipped: Vec<Vec<DeviceKey>>,
+        skipped: std::sync::Mutex<Vec<Vec<DeviceKey>>>,
     }
 
     impl platform_api::PlatformApi for Recording {
         fn get_thermals(
-            &mut self,
+            &self,
             _cols: ThermalInfoCols,
             skip: &[DeviceKey],
         ) -> Result<Vec<ThermalInfo>, platform_api::PlatformError> {
-            self.skipped.push(skip.to_vec());
+            self.skipped.lock().unwrap().push(skip.to_vec());
             Ok(self
                 .thermals
                 .iter()
@@ -1046,12 +1046,12 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Recording {
             thermals: vec![thermal("ASIC"), thermal("Ambient")],
-            skipped: Vec::new(),
+            skipped: std::sync::Mutex::new(Vec::new()),
         };
         u.update(&mut p, &m.db, &intervals, t0, &never_stop)
             .unwrap();
         assert_eq!(
-            p.skipped[0],
+            p.skipped.lock().unwrap()[0],
             Vec::<DeviceKey>::new(),
             "nothing is skipped the first time"
         );
@@ -1066,7 +1066,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            p.skipped[1],
+            p.skipped.lock().unwrap()[1],
             vec![DeviceKey::from("thermals[Ambient]")],
             "the ASIC is due again, Ambient is not, CPU was never seen"
         );

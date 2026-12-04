@@ -637,47 +637,49 @@ mod tests {
     /// fail its reads.
     #[derive(Default)]
     struct FakePlatform {
-        psus: Vec<platform_api::PsuInfo>,
+        psus: std::sync::Mutex<Vec<platform_api::PsuInfo>>,
         fail: bool,
         /// Fail this many `get_psus` calls, then answer.
         fail_first: usize,
         fail_on: Option<usize>,
         modular: bool,
         /// Fail this many `get_chassis_info` calls, then answer.
-        chassis_fail_first: usize,
-        leds: Vec<(DeviceKey, LedColor)>,
+        chassis_fail_first: std::sync::atomic::AtomicUsize,
+        leds: std::sync::Mutex<Vec<(DeviceKey, LedColor)>>,
         led_error: Option<PlatformError>,
-        master_leds: Vec<LedColor>,
-        reads: usize,
-        fan_cols: Vec<FanInfoCols>,
+        master_leds: std::sync::Mutex<Vec<LedColor>>,
+        reads: std::sync::atomic::AtomicUsize,
+        fan_cols: std::sync::Mutex<Vec<FanInfoCols>>,
     }
 
     impl PlatformApi for FakePlatform {
-        fn get_psus(&mut self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
-            self.reads += 1;
-            if self.fail || self.reads <= self.fail_first || self.fail_on == Some(self.reads) {
+        fn get_psus(&self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
+            let reads = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if self.fail || reads <= self.fail_first || self.fail_on == Some(reads) {
                 return Err(PlatformError::Backend("i2c timeout".into()));
             }
-            Ok(self.psus.clone())
+            Ok(self.psus.lock().unwrap().clone())
         }
-        // Model the facade's scoped read: validate against the already known
-        // device list without issuing another PSU hardware snapshot.
         fn get_psu_fans(
-            &mut self,
+            &self,
             key: &DeviceKey,
             details: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
-            if !self.psus.iter().any(|psu| psu.key == *key) {
+            if !self.psus.lock().unwrap().iter().any(|psu| psu.key == *key) {
                 return Err(PlatformError::NotFound(key.to_string()));
             }
             self.get_fans(if details { FAN_COLS } else { FAN_LED_COLS }, true)
         }
         fn get_chassis_info(
-            &mut self,
+            &self,
             _cols: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, PlatformError> {
-            if self.chassis_fail_first > 0 {
-                self.chassis_fail_first -= 1;
+            let prev = self
+                .chassis_fail_first
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if prev > 0 {
+                self.chassis_fail_first
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(PlatformError::Backend("i2c timeout".into()));
             }
             Ok(platform_api::ChassisInfo {
@@ -686,38 +688,42 @@ mod tests {
             })
         }
         fn get_fans(
-            &mut self,
+            &self,
             cols: FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
-            self.fan_cols.push(cols);
+            self.fan_cols.lock().unwrap().push(cols);
             if self.fail {
                 return Err(PlatformError::Backend("i2c timeout".into()));
             }
             Ok(Vec::new())
         }
         fn set_psu_led(
-            &mut self,
+            &self,
             psu: &DeviceKey,
             color: LedColor,
         ) -> Result<Option<bool>, PlatformError> {
-            self.leds.push((psu.clone(), color));
+            self.leds.lock().unwrap().push((psu.clone(), color));
             if let Some(e) = self.led_error.clone() {
                 return Err(e);
             }
-            // As the hardware does: the next `get_status_led` answers the new
-            // colour, which is what the read-back exists to publish.
-            for p in self.psus.iter_mut().filter(|p| p.key == *psu) {
+            for p in self
+                .psus
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .filter(|p| p.key == *psu)
+            {
                 p.status_led = Some(color.to_string());
             }
             Ok(Some(true))
         }
         fn set_psu_master_led(
-            &mut self,
+            &self,
             _psu: &DeviceKey,
             color: LedColor,
         ) -> Result<Option<bool>, PlatformError> {
-            self.master_leds.push(color);
+            self.master_leds.lock().unwrap().push(color);
             Ok(Some(true))
         }
     }
@@ -767,7 +773,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         db.chassis
@@ -782,7 +788,7 @@ mod tests {
 
         assert_eq!(code, 143);
         assert_eq!(
-            p.leds,
+            (*p.leds.lock().unwrap()),
             vec![(key_of("PSU 1"), LedColor::Green)],
             "the first pass writes every LED"
         );
@@ -810,7 +816,7 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert!(p.leds.is_empty());
+        assert!((*p.leds.lock().unwrap()).is_empty());
         assert!(db.psu.is_empty());
         assert!(db.psu.writes().is_empty());
     }
@@ -822,7 +828,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         let mut cycles = Cycles::Fixed {
@@ -830,11 +836,14 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert!(p.master_leds.is_empty(), "no budget, no master LED");
+        assert!(
+            (*p.master_leds.lock().unwrap()).is_empty(),
+            "no budget, no master LED"
+        );
 
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             modular: true,
             ..Default::default()
         };
@@ -843,7 +852,11 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert_eq!(p.master_leds.len(), 1, "the first pass always writes it");
+        assert_eq!(
+            (*p.master_leds.lock().unwrap()).len(),
+            1,
+            "the first pass always writes it"
+        );
     }
 
     /// A failed read at start-up publishes no count, and the first read that
@@ -860,7 +873,7 @@ mod tests {
         let db = Db::new();
         // The read before the first cycle and the first pass's read both fail.
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1"), healthy("PSU 2")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1"), healthy("PSU 2")]),
             fail_first: 2,
             ..Default::default()
         };
@@ -923,7 +936,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         let mut cycles = Cycles::Fixed {
@@ -949,9 +962,9 @@ mod tests {
         let log = pmon_common::logging::capture();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             modular: true,
-            chassis_fail_first: 1,
+            chassis_fail_first: std::sync::atomic::AtomicUsize::new(1),
             ..Default::default()
         };
         let mut cycles = Cycles::Fixed {
@@ -959,7 +972,11 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert_eq!(p.master_leds.len(), 1, "the second pass runs the budget");
+        assert_eq!(
+            (*p.master_leds.lock().unwrap()).len(),
+            1,
+            "the second pass runs the budget"
+        );
         assert!(log.logged(
             log::Level::Warn,
             "Failed to read whether the chassis is modular"
@@ -981,7 +998,7 @@ mod tests {
         let mut stale = healthy("PSU 1");
         stale.status_led = Some("red".to_string());
         let mut p = FakePlatform {
-            psus: vec![stale],
+            psus: std::sync::Mutex::new(vec![stale]),
             ..Default::default()
         };
         one_pass(
@@ -993,9 +1010,13 @@ mod tests {
             &db.chassis,
             &mut ReadState::default(),
         );
-        assert_eq!(p.leds, vec![(key_of("PSU 1"), LedColor::Green)]);
         assert_eq!(
-            p.reads, 2,
+            (*p.leds.lock().unwrap()),
+            vec![(key_of("PSU 1"), LedColor::Green)]
+        );
+        assert_eq!(
+            p.reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
             "once for the pass, once to read the colour back"
         );
         assert_eq!(
@@ -1011,7 +1032,7 @@ mod tests {
         let mut row = healthy("PSU 1");
         row.status_led = Some("red".into());
         let mut platform = FakePlatform {
-            psus: vec![row],
+            psus: std::sync::Mutex::new(vec![row]),
             fail_on: Some(2),
             ..Default::default()
         };
@@ -1038,7 +1059,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         let mut cycles = Cycles::Fixed {
@@ -1047,7 +1068,8 @@ mod tests {
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
         assert_eq!(
-            p.reads, 3,
+            p.reads.load(std::sync::atomic::Ordering::SeqCst),
+            3,
             "once for the count, once for the pass, once to read the colour back"
         );
     }
@@ -1060,7 +1082,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         let mut cycles = Cycles::Fixed {
@@ -1068,7 +1090,10 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert_eq!(p.fan_cols, vec![FAN_COLS, FanInfoCols::STATUS_LED]);
+        assert_eq!(
+            (*p.fan_cols.lock().unwrap()),
+            vec![FAN_COLS, FanInfoCols::STATUS_LED]
+        );
     }
 
     /// A pass that wrote no LED publishes the colour its own read saw, without
@@ -1079,7 +1104,7 @@ mod tests {
         tokio::time::pause();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         // The first pass writes every LED; the second, steady, writes none.
@@ -1088,10 +1113,18 @@ mod tests {
             code: 0,
         };
         run(&mut p, &db.tables(), &db.chassis, &mut cycles).await;
-        assert_eq!(p.leds.len(), 1, "only the first pass wrote");
-        assert_eq!(p.reads, 4, "the count, two passes, and one read-back");
         assert_eq!(
-            p.fan_cols,
+            (*p.leds.lock().unwrap()).len(),
+            1,
+            "only the first pass wrote"
+        );
+        assert_eq!(
+            p.reads.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "the count, two passes, and one read-back"
+        );
+        assert_eq!(
+            (*p.fan_cols.lock().unwrap()),
             vec![FAN_COLS, FanInfoCols::STATUS_LED, FanInfoCols::STATUS_LED]
         );
         let led_writes = db
@@ -1109,7 +1142,7 @@ mod tests {
     fn a_pass_that_wrote_no_led_publishes_the_colour_its_own_read_saw() {
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             ..Default::default()
         };
         let mut updater = Updater::new();
@@ -1125,8 +1158,8 @@ mod tests {
             &mut read,
         );
         // Someone else turns it amber; the PSU itself is unchanged.
-        p.psus[0].status_led = Some("amber".to_string());
-        let before = p.reads;
+        (*p.psus.lock().unwrap())[0].status_led = Some("amber".to_string());
+        let before = p.reads.load(std::sync::atomic::Ordering::SeqCst);
         one_pass(
             &mut p,
             &mut updater,
@@ -1136,7 +1169,11 @@ mod tests {
             &db.chassis,
             &mut read,
         );
-        assert_eq!(p.reads - before, 1, "no read-back without a write");
+        assert_eq!(
+            p.reads.load(std::sync::atomic::Ordering::SeqCst) - before,
+            1,
+            "no read-back without a write"
+        );
         assert_eq!(
             db.psu.field("PSU 1", "led_status").as_deref(),
             Some("amber")
@@ -1152,7 +1189,7 @@ mod tests {
         let log = pmon_common::logging::capture();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             led_error: Some(PlatformError::NotSupported(String::new())),
             ..Default::default()
         };
@@ -1176,7 +1213,7 @@ mod tests {
         let log = pmon_common::logging::capture();
         let db = Db::new();
         let mut p = FakePlatform {
-            psus: vec![healthy("PSU 1")],
+            psus: std::sync::Mutex::new(vec![healthy("PSU 1")]),
             led_error: Some(PlatformError::Backend("i2c timeout".into())),
             ..Default::default()
         };
@@ -1256,11 +1293,11 @@ mod tests {
     }
 
     impl PlatformApi for Shaped {
-        fn get_psus(&mut self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
+        fn get_psus(&self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
             Ok(self.psus.clone())
         }
         fn get_chassis_info(
-            &mut self,
+            &self,
             _cols: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, PlatformError> {
             Ok(platform_api::ChassisInfo {
@@ -1355,17 +1392,17 @@ mod tests {
         }
     }
     struct MixedFanProvider {
-        scoped: Vec<String>,
-        fallback_calls: usize,
+        scoped: std::sync::Mutex<Vec<String>>,
+        fallback_calls: std::sync::atomic::AtomicUsize,
         fail_fallback: bool,
     }
     impl PlatformApi for MixedFanProvider {
         fn get_psu_fans(
-            &mut self,
+            &self,
             key: &DeviceKey,
             _details: bool,
         ) -> Result<Vec<platform_api::FanInfo>, PlatformError> {
-            self.scoped.push(key.to_string());
+            self.scoped.lock().unwrap().push(key.to_string());
             if key.as_str() == "psus[0]" {
                 Ok(vec![platform_api::FanInfo {
                     key: "psus[0]/fans[0]".into(),
@@ -1376,11 +1413,12 @@ mod tests {
             }
         }
         fn get_fans(
-            &mut self,
+            &self,
             _cols: FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<platform_api::FanInfo>, PlatformError> {
-            self.fallback_calls += 1;
+            self.fallback_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail_fallback {
                 return Err(PlatformError::Backend("fan I/O".into()));
             }
@@ -1401,8 +1439,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut platform = MixedFanProvider {
-            scoped: vec![],
-            fallback_calls: 0,
+            scoped: std::sync::Mutex::new(vec![]),
+            fallback_calls: std::sync::atomic::AtomicUsize::new(0),
             fail_fallback: false,
         };
         let mut state = FanReadState::default();
@@ -1410,12 +1448,22 @@ mod tests {
         let fans = snapshot.fans;
         assert_eq!(fans.len(), 2);
         assert_ne!(fans[0].key, fans[1].key);
-        assert_eq!(platform.scoped, ["psus[0]", "psus[1]"]);
-        assert_eq!(platform.fallback_calls, 1);
+        assert_eq!(*platform.scoped.lock().unwrap(), ["psus[0]", "psus[1]"]);
+        assert_eq!(
+            platform
+                .fallback_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         let again = read_psu_fans(&mut platform, &psus, None, &mut state).unwrap();
         assert_eq!(again.fans.len(), 2);
-        assert_eq!(platform.scoped, ["psus[0]", "psus[1]"]);
-        assert_eq!(platform.fallback_calls, 2);
+        assert_eq!(*platform.scoped.lock().unwrap(), ["psus[0]", "psus[1]"]);
+        assert_eq!(
+            platform
+                .fallback_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
     #[test]
     fn a_failed_full_fan_fallback_is_not_a_successful_empty_snapshot() {
@@ -1424,22 +1472,27 @@ mod tests {
             ..platform_api::PsuInfo::new(PowerEntityKind::Psu)
         }];
         let mut platform = MixedFanProvider {
-            scoped: vec![],
-            fallback_calls: 0,
+            scoped: std::sync::Mutex::new(vec![]),
+            fallback_calls: std::sync::atomic::AtomicUsize::new(0),
             fail_fallback: true,
         };
         assert!(matches!(
             read_psu_fans(&mut platform, &psus, None, &mut FanReadState::default()),
             Err(PlatformError::Backend(_))
         ));
-        assert_eq!(platform.fallback_calls, 1);
+        assert_eq!(
+            platform
+                .fallback_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
     struct FanFaultProvider {
         psus: Vec<platform_api::PsuInfo>,
         scoped_error: Option<PlatformError>,
         use_fallback: bool,
         fail_fallback: bool,
-        details: Vec<(DeviceKey, bool)>,
+        details: std::sync::Mutex<Vec<(DeviceKey, bool)>>,
     }
     impl FanFaultProvider {
         fn new() -> Self {
@@ -1448,7 +1501,7 @@ mod tests {
                 scoped_error: None,
                 use_fallback: false,
                 fail_fallback: false,
-                details: Vec::new(),
+                details: std::sync::Mutex::new(Vec::new()),
             }
         }
         fn fan(psu: &platform_api::PsuInfo) -> FanInfo {
@@ -1465,11 +1518,11 @@ mod tests {
         }
     }
     impl PlatformApi for FanFaultProvider {
-        fn get_psus(&mut self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
+        fn get_psus(&self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
             Ok(self.psus.clone())
         }
         fn get_chassis_info(
-            &mut self,
+            &self,
             _: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, PlatformError> {
             Ok(platform_api::ChassisInfo {
@@ -1478,23 +1531,23 @@ mod tests {
             })
         }
         fn get_fan_drawers(
-            &mut self,
+            &self,
             _: FanDrawerInfoCols,
         ) -> Result<Vec<platform_api::FanDrawerInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn get_modules(
-            &mut self,
+            &self,
             _: ModuleInfoCols,
         ) -> Result<Vec<platform_api::ModuleInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn get_psu_fans(
-            &mut self,
+            &self,
             key: &DeviceKey,
             details: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
-            self.details.push((key.clone(), details));
+            self.details.lock().unwrap().push((key.clone(), details));
             if self.use_fallback {
                 return Err(PlatformError::NotSupported("scoped".into()));
             }
@@ -1506,22 +1559,18 @@ mod tests {
             let psu = self.psus.iter().find(|psu| psu.key == *key).unwrap();
             Ok(vec![Self::fan(psu)])
         }
-        fn get_fans(&mut self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
+        fn get_fans(&self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
             if self.fail_fallback {
                 Err(PlatformError::Backend("full fan snapshot".into()))
             } else {
                 Ok(self.psus.iter().map(Self::fan).collect())
             }
         }
-        fn set_psu_led(
-            &mut self,
-            _: &DeviceKey,
-            _: LedColor,
-        ) -> Result<Option<bool>, PlatformError> {
+        fn set_psu_led(&self, _: &DeviceKey, _: LedColor) -> Result<Option<bool>, PlatformError> {
             Ok(Some(true))
         }
         fn set_psu_master_led(
-            &mut self,
+            &self,
             _: &DeviceKey,
             _: LedColor,
         ) -> Result<Option<bool>, PlatformError> {
@@ -1580,7 +1629,7 @@ mod tests {
                 1
             );
             platform.scoped_error = None;
-            platform.details.clear();
+            platform.details.lock().unwrap().clear();
             one_pass(
                 &mut platform,
                 &mut updater,
@@ -1592,6 +1641,8 @@ mod tests {
             );
             assert!(platform
                 .details
+                .lock()
+                .unwrap()
                 .iter()
                 .any(|(key, details)| key == &platform.psus[0].key && *details));
             assert_eq!(db.fan.field("PSU 1 FAN 1", "speed").as_deref(), Some("50"));
@@ -1663,14 +1714,14 @@ mod tests {
         #[derive(Default)]
         struct Modules {
             fail: bool,
-            master_leds: usize,
+            master_leds: std::sync::atomic::AtomicUsize,
         }
         impl PlatformApi for Modules {
-            fn get_psus(&mut self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
+            fn get_psus(&self) -> Result<Vec<platform_api::PsuInfo>, PlatformError> {
                 Ok(vec![healthy("PSU 1")])
             }
             fn get_chassis_info(
-                &mut self,
+                &self,
                 _: ChassisInfoCols,
             ) -> Result<platform_api::ChassisInfo, PlatformError> {
                 Ok(platform_api::ChassisInfo {
@@ -1679,7 +1730,7 @@ mod tests {
                 })
             }
             fn get_modules(
-                &mut self,
+                &self,
                 _: ModuleInfoCols,
             ) -> Result<Vec<platform_api::ModuleInfo>, PlatformError> {
                 if self.fail {
@@ -1694,11 +1745,12 @@ mod tests {
                 }])
             }
             fn set_psu_master_led(
-                &mut self,
+                &self,
                 _: &DeviceKey,
                 _: LedColor,
             ) -> Result<Option<bool>, PlatformError> {
-                self.master_leds += 1;
+                self.master_leds
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(true))
             }
         }
@@ -1726,7 +1778,13 @@ mod tests {
                 .as_deref(),
             Some("400.0")
         );
-        assert_eq!(platform.master_leds, 1, "no new master-LED verdict");
+        assert_eq!(
+            platform
+                .master_leds
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no new master-LED verdict"
+        );
         assert!(log.contains("Skipping power budget: incomplete power readings: get_modules: platform error: module I/O"));
     }
 }
