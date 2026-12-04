@@ -163,6 +163,17 @@ def unhandled_disk():
     return (lambda: platform({'sda': Disk(), 'sdb': None})), 1
 
 
+def unreadable_disks_without_counters():
+    return (lambda: platform({'vda': None, 'vdb': None},
+                             intervals={'daemon_polling_interval': '60',
+                                        'fsstats_sync_interval': '100'})), 3
+
+
+def unreadable_disks_with_partial_counters():
+    return (lambda: platform({'vda': None, 'vdb': None},
+                             statedb={'vdb': {'latest_fsio_reads': '17'}})), 1
+
+
 def short_intervals():
     # Poll every minute, sync every hundred seconds: a sync falls due.
     def build():
@@ -182,7 +193,8 @@ def disk_getter_raises():
 
 
 SCENARIOS = [fresh_start, statedb_baseline, json_baseline, counters_unreadable, unhandled_disk,
-             short_intervals, bad_interval, disk_getter_raises]
+             unreadable_disks_without_counters, unreadable_disks_with_partial_counters, short_intervals,
+             bad_interval, disk_getter_raises]
 
 
 def names():
