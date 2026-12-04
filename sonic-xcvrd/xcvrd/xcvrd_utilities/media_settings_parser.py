@@ -551,23 +551,103 @@ def get_speed_lane_count_and_subport(port, cfg_port_tbl):
     return port_speed, lane_count, subport_num
 
 
-def notify_media_setting(logical_port_name, transceiver_dict,
-                         xcvr_table_helper, port_mapping):
-
-    if not media_settings_present():
+def notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping):
+    """Publish SI_SETTINGS_UNAVAIL for a port with no media settings: a terminal signal that lets
+    orchagent stop deferring and bring the port up on default serdes."""
+    if not xcvr_table_helper:
         return
+    # Idempotent: if APPL_DB already holds UNAVAIL, don't re-write it - avoids churn on the 60s
+    # EEPROM-retry give-up path and keeps warm restart hitless.
+    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) == SI_SETTINGS_UNAVAIL_VALUE:
+        return
+    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if asic_index is None:
+        return
+    physical_port_list = port_mapping.logical_port_name_to_physical_port_list(logical_port_name)
+    if physical_port_list is None:
+        return
+
+    ganged_port = len(physical_port_list) > 1
+    ganged_member_num = 1
+    app_port_tbl = xcvr_table_helper.get_app_port_tbl(asic_index)
+    for _ in physical_port_list:
+        port_name = common.get_physical_port_name(logical_port_name, ganged_member_num, ganged_port)
+        ganged_member_num += 1
+        app_port_tbl.set(port_name, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_UNAVAIL_VALUE)])
+        helper_logger.log_notice("Notify media setting: no SI settings for port {}, "
+                                 "publishing SI_SETTINGS_UNAVAIL".format(port_name))
+
+
+def notify_si_settings_default(logical_port_name, xcvr_table_helper, port_mapping):
+    """Publish SI_SETTINGS_DEFAULT on transceiver removal so orchagent re-arms its admin gate and the
+    next insert's admin-up waits for the new module's SI."""
+    if not xcvr_table_helper:
+        return
+    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if asic_index is None:
+        return
+    physical_port_list = port_mapping.logical_port_name_to_physical_port_list(logical_port_name)
+    if physical_port_list is None:
+        return
+
+    ganged_port = len(physical_port_list) > 1
+    ganged_member_num = 1
+    app_port_tbl = xcvr_table_helper.get_app_port_tbl(asic_index)
+    for _ in physical_port_list:
+        port_name = common.get_physical_port_name(logical_port_name, ganged_member_num, ganged_port)
+        ganged_member_num += 1
+        app_port_tbl.set(port_name, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_DEFAULT_VALUE)])
+        helper_logger.log_notice("Notify media setting: transceiver removed for port {}, "
+                                 "publishing SI_SETTINGS_DEFAULT".format(port_name))
+
+
+def notify_media_setting(logical_port_name, transceiver_dict,
+                         xcvr_table_helper, port_mapping, is_boot_scan=False):
 
     if not xcvr_table_helper:
         helper_logger.log_error("Notify media setting: xcvr_table_helper "
                                 "not initialized for lport {}".format(logical_port_name))
         return
 
-    if not xcvr_table_helper.is_npu_si_settings_update_required(logical_port_name, port_mapping):
-        helper_logger.log_notice("Notify media setting: Media settings already "
-                                 "notified for lport {}".format(logical_port_name))
-        return
+    # Fire-once (warm-safe). A terminal value means already published (this run or warm-retained):
+    # NOTIFIED is hard - never re-publish it, re-publishing on a warm restart could make orchagent
+    # reprogram serdes on an up MAC. UNAVAIL is soft - fall through so a later successful read can
+    # upgrade the port to NOTIFIED; the UNAVAIL-publishing paths below are no-ops when the field is
+    # already UNAVAIL, so this stays warm-safe and churn-free.
+    if not xcvr_table_helper.is_si_settings_update_required(logical_port_name, port_mapping):
+        if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) != SI_SETTINGS_UNAVAIL_VALUE:
+            helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
+                                     "skipping re-publish".format(logical_port_name))
+            return
 
+    # Warm-upgrade guard (one-shot, boot-present ports only): a warm boot from an image that never
+    # wrote si_settings_notification (pre-fire-once / NPU_SI) leaves the field absent while the MAC
+    # stays up (host_tx_ready 'true', retained in STATE_DB). Publishing NOTIFIED then carries serdes
+    # FVs that orchagent would use to reprogram - and bounce - the live MAC. Publish UNAVAIL instead:
+    # it releases the gate with no serdes, so no flap. This is decided once at xcvrd start, so it is
+    # gated on is_boot_scan (only the boot scan over ports present then passes it). A later SFP insert
+    # is never a warm-upgrade retained-up port, so it takes the normal path and gets NOTIFIED - without
+    # is_boot_scan the warm-restore flag would stay set for the whole uptime (restore_count clears only
+    # on a cold start) and wrongly give every post-reboot insert UNAVAIL. Warm only - a fast reboot
+    # re-inits the ASIC (MAC down), so NOTIFIED is safe and required there.
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if is_boot_scan and asic_index is not None:
+        ns = common.get_namespace_from_asic_id(asic_index)
+        if (common.is_syncd_warm_restore_complete(ns)
+                and not common.is_fast_reboot_enabled(ns)
+                and xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
+                and xcvr_table_helper.get_state_db_port_table_val_by_key(
+                    logical_port_name, port_mapping, 'host_tx_ready') == 'true'):
+            helper_logger.log_notice("Notify media setting: warm upgrade, MAC up and no SI field for "
+                                     "lport {}; publishing SI_SETTINGS_UNAVAIL to avoid a flap"
+                                     .format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
+            return
+
+    if not media_settings_present():
+        # No media settings: publish UNAVAIL so orchagent brings the port up on default serdes.
+        notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
+        return
 
     port_speed, lane_count, subport_num = get_speed_lane_count_and_subport(logical_port_name, xcvr_table_helper.get_cfg_port_tbl(asic_index))
     gearbox_lanes_dict = xcvr_table_helper.get_gearbox_line_lanes_dict() or {}
@@ -609,7 +689,8 @@ def notify_media_setting(logical_port_name, transceiver_dict,
         custom_media_dict = get_custom_media_settings_value(physical_port, key)
 
         if not media_dict and not custom_media_dict:
-            helper_logger.log_info("Error in obtaining media setting for {}".format(logical_port_name))
+            helper_logger.log_info("No media setting for {}; publishing SI_SETTINGS_UNAVAIL".format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
             return
 
         fvs_list = MediaSettingsParserBase.to_db_value(
@@ -622,8 +703,13 @@ def notify_media_setting(logical_port_name, transceiver_dict,
             fvs_list.append((CustomMediaSettingsParser.CUSTOM_SERDES_ATTRS_KEY_IN_DB, custom_db_value))
 
         if not fvs_list:
-            helper_logger.log_info("Error in obtaining media setting for {}".format(logical_port_name))
+            helper_logger.log_info("No media setting for {}; publishing SI_SETTINGS_UNAVAIL".format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
             return
+
+        # Send the notification in the same APPL_DB update as the serdes settings, so orchagent gets
+        # both atomically. Counterless, no ack.
+        fvs_list.append((SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_NOTIFIED_VALUE))
 
         fvs = swsscommon.FieldValuePairs(len(fvs_list))
 
@@ -633,6 +719,5 @@ def notify_media_setting(logical_port_name, transceiver_dict,
             fvs[index] = (str(media_key), str(val_str))
 
         xcvr_table_helper.get_app_port_tbl(asic_index).set(port_name, fvs)
-        xcvr_table_helper.get_state_port_tbl(asic_index).set(logical_port_name, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY, NPU_SI_SETTINGS_NOTIFIED_VALUE)])
         helper_logger.log_notice("Notify media setting: Published SI setting "
                                  "for lport {} in APP_DB".format(logical_port_name))

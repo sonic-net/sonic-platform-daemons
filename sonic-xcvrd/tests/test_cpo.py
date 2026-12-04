@@ -693,7 +693,7 @@ class TestCpoStateUpdateTask:
         task.xcvr_table_helper.get_cfg_port_tbl(0).get.return_value = (
             True, [('speed', '400000'), ('lanes', '1,2,3,4')])
         monkeypatch.setattr(task.xcvr_table_helper, 'get_gearbox_line_lanes_dict', MagicMock(return_value={}))
-        monkeypatch.setattr(task.xcvr_table_helper, 'is_npu_si_settings_update_required', MagicMock(return_value=True))
+        monkeypatch.setattr(task.xcvr_table_helper, 'is_si_settings_update_required', MagicMock(return_value=True))
         settings = {'GLOBAL_MEDIA_SETTINGS': {'1-1': {
             'FAKE_MANUFACTURER-FAKE_MODEL': {
                 'main': {'lane0': '0x11', 'lane1': '0x12', 'lane2': '0x13', 'lane3': '0x14'},
@@ -711,7 +711,12 @@ class TestCpoStateUpdateTask:
         app_table.set.assert_called_once()
         port, values = app_table.set.call_args.args
         assert port == 'Ethernet0'
-        assert dict(values) == {'main': '0x11,0x12,0x13,0x14'}
+        # The serdes FVs are published together with the terminal SI notification.
+        assert dict(values) == {
+            'main': '0x11,0x12,0x13,0x14',
+            xcvrd.media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY:
+                xcvrd.media_settings_parser.SI_SETTINGS_NOTIFIED_VALUE,
+        }
 
 
 class TestCpoDomInfoUpdateTask:

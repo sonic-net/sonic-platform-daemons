@@ -161,6 +161,11 @@ def waiting_time_compensation_with_sleep(time_start, time_to_wait):
 
 class SfpStateUpdateTask(threading.Thread):
     RETRY_EEPROM_READING_INTERVAL = 60
+    # Give up holding orchagent's SI admin gate after this many failed EEPROM reads of a present
+    # module (the boot/insert read is the first). At the 60s retry interval this caps the gate hold
+    # at ~60s: on give-up publish SI_SETTINGS_UNAVAIL (the port comes up on default serdes) and keep
+    # retrying, so a later successful read upgrades the port to NOTIFIED.
+    SI_EEPROM_GIVEUP_ATTEMPTS = 2
     SYSLOG_IDENTIFIER = SYSLOG_IDENTIFIER_SFPSTATEUPDATETASK
 
     def __init__(self, namespaces, port_mapping, port_obj_dict, main_thread_stop_event, sfp_error_event):
@@ -173,6 +178,8 @@ class SfpStateUpdateTask(threading.Thread):
         self.port_mapping = copy.deepcopy(port_mapping)
         # A set to hold those logical port name who fail to read EEPROM
         self.retry_eeprom_set = set()
+        # Per-port failed-EEPROM-read count, to bound the SI admin-gate hold (SI_EEPROM_GIVEUP_ATTEMPTS)
+        self.retry_eeprom_count = {}
         # To avoid retry EEPROM read too fast, record the last EEPROM read timestamp in this member
         self.last_retry_eeprom_time = 0
         # A dict to hold SFP error event, for SFP insert/remove event, it is not necessary to cache them
@@ -400,14 +407,13 @@ class SfpStateUpdateTask(threading.Thread):
                 helper_logger.log_warning("Got invalid asic index for {}, ignored while posting SFP info during boot-up".format(logical_port_name))
                 continue
 
-            # Get warm/fast reboot status for this ASIC's namespace
-            namespace = common.get_namespace_from_asic_id(asic_index)
-            is_warm_fast_reboot = self.warm_fast_reboot_status.get(namespace, False)
-
             rc = self.post_port_info_to_db(logical_port_name, port_mapping, xcvr_table_helper.get_intf_tbl(asic_index), transceiver_dict, stop_event)
             if rc != SFP_EEPROM_NOT_READY:
-                if is_warm_fast_reboot == False:
-                    media_settings_parser.notify_media_setting(logical_port_name, transceiver_dict, xcvr_table_helper, port_mapping)
+                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs
+                # fast/cold. Boot-present ports get no insert event, so on a fast reboot this scan is
+                # their only publisher - suppressing here would strand orchagent's gate. is_boot_scan
+                # scopes the warm-upgrade UNAVAIL guard to this one-shot pass over boot-present ports.
+                media_settings_parser.notify_media_setting(logical_port_name, transceiver_dict, xcvr_table_helper, port_mapping, is_boot_scan=True)
             else:
                 retry_eeprom_set.add(logical_port_name)
         
@@ -652,8 +658,10 @@ class SfpStateUpdateTask(threading.Thread):
                                 if rc != SFP_EEPROM_NOT_READY:
                                     self.post_port_thresholds_to_db(logical_port)
 
-                                    if not self.is_warm_fast_reboot_for_lport(logical_port):
-                                        media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                                    # Publish unconditionally: notify_media_setting's APPL_DB guard
+                                    # handles warm (skip) vs fast/cold (publish). A suppression here
+                                    # would strand orchagent's gate on a fast reboot.
+                                    media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
                                     transceiver_dict.clear()
                             elif value == sfp_status_helper.SFP_STATUS_REMOVED:
                                 # Remove the API object for this physical port
@@ -663,8 +671,9 @@ class SfpStateUpdateTask(threading.Thread):
                                 except (NotImplementedError, AttributeError) as e:
                                     helper_logger.log_error(f"Failed to remove xcvr api for port {key}: {str(e)}")
                                 helper_logger.log_notice("{}: Got SFP removed event".format(logical_port))
-                                state_port_table = self.xcvr_table_helper.get_state_port_tbl(asic_index)
-                                state_port_table.set(logical_port, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY, NPU_SI_SETTINGS_DEFAULT_VALUE)])
+                                # Re-arm orchagent's gate: publish SI_SETTINGS_DEFAULT so the next insert waits for SI.
+                                media_settings_parser.notify_si_settings_default(
+                                    logical_port, self.xcvr_table_helper, self.port_mapping)
                                 common.update_port_transceiver_status_table_sw(
                                     logical_port, self.xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_REMOVED)
                                 helper_logger.log_notice("{}: received plug out and update port sfp status table.".format(logical_port))
@@ -835,15 +844,8 @@ class SfpStateUpdateTask(threading.Thread):
         #  3. SFP is not present. Only update TRANSCEIVER_STATUS_INFO table.
         status_sw_tbl = self.xcvr_table_helper.get_status_sw_tbl(port_change_event.asic_id)
         int_tbl = self.xcvr_table_helper.get_intf_tbl(port_change_event.asic_id)
-        # Initialize the NPU_SI_SETTINGS_SYNC_STATUS to default value
-        state_port_table = self.xcvr_table_helper.get_state_port_tbl(port_change_event.asic_id)
-        found, state_port_table_fvs = state_port_table.get(port_change_event.port_name)
-        if not found:
-            helper_logger.log_notice("Add logical port: Creating STATE_DB PORT_TABLE as unable to find for lport {}".format(port_change_event.port_name))
-            state_port_table_fvs = []
-        state_port_table.set(port_change_event.port_name, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY,
-                                                      NPU_SI_SETTINGS_DEFAULT_VALUE)])
-        helper_logger.log_notice("Add logical port: Initialized NPU_SI_SETTINGS_SYNC_STATUS for lport {}".format(port_change_event.port_name))
+        # No per-port init. A port with no si_settings_notification is "not yet notified",
+        # which is the state orchagent defers on.
 
         error_description = 'N/A'
         status = None
@@ -878,8 +880,8 @@ class SfpStateUpdateTask(threading.Thread):
                 self.retry_eeprom_set.add(port_change_event.port_name)
             else:
                 self.post_port_thresholds_to_db(port_change_event.port_name)
-                if not self.is_warm_fast_reboot_for_lport(port_change_event.port_name):
-                    media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs fast/cold.
+                media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
         else:
             status = sfp_status_helper.SFP_STATUS_REMOVED if not status else status
         common.update_port_transceiver_status_table_sw(port_change_event.port_name, status_sw_tbl, status, error_description)
@@ -906,10 +908,20 @@ class SfpStateUpdateTask(threading.Thread):
             if rc != SFP_EEPROM_NOT_READY:
                 self.post_port_thresholds_to_db(logical_port)
 
-                if not self.is_warm_fast_reboot_for_lport(logical_port):
-                    media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs fast/cold.
+                # A successful read after a give-up UNAVAIL upgrades the port to NOTIFIED (UNAVAIL is soft).
+                media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
                 transceiver_dict.clear()
                 retry_success_set.add(logical_port)
+                self.retry_eeprom_count.pop(logical_port, None)
+            else:
+                # The read that first put this port in the retry set already counts as one failure, so
+                # the default below starts at 1. Once SI_EEPROM_GIVEUP_ATTEMPTS failures accrue (~60s),
+                # stop holding orchagent's admin gate: publish SI_SETTINGS_UNAVAIL so the port comes up
+                # on default serdes. Keep retrying - a later successful read upgrades it to NOTIFIED.
+                self.retry_eeprom_count[logical_port] = self.retry_eeprom_count.get(logical_port, 1) + 1
+                if self.retry_eeprom_count[logical_port] >= self.SI_EEPROM_GIVEUP_ATTEMPTS:
+                    media_settings_parser.notify_si_settings_unavailable(logical_port, self.xcvr_table_helper, self.port_mapping)
         # Update retry EEPROM set
         self.retry_eeprom_set -= retry_success_set
 
@@ -986,30 +998,6 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             if key in ["PortConfigDone", "PortInitDone"]:
                 break
 
-    """
-    Initialize NPU_SI_SETTINGS_SYNC_STATUS_KEY field in STATE_DB PORT_TABLE|<lport>
-    if not already present for a port.
-    """
-    def initialize_port_init_control_fields_in_port_table(self, port_mapping_data):
-        logical_port_list = port_mapping_data.logical_port_list
-        for lport in logical_port_list:
-            asic_index = port_mapping_data.get_asic_id_for_logical_port(lport)
-            state_port_table  = self.xcvr_table_helper.get_state_port_tbl(asic_index)
-            if state_port_table is None:
-                helper_logger.log_error("Port init control: state_port_tbl is None for lport {}".format(lport))
-                continue
-
-            found, state_port_table_fvs = state_port_table.get(lport)
-            if not found:
-                self.log_notice("Port init control: Creating STATE_DB PORT_TABLE as unable to find for lport {}".format(lport))
-                state_port_table_fvs = []
-            state_port_table_fvs_dict = dict(state_port_table_fvs)
-            if NPU_SI_SETTINGS_SYNC_STATUS_KEY not in state_port_table_fvs_dict:
-                state_port_table.set(lport, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY,
-                                              NPU_SI_SETTINGS_DEFAULT_VALUE)])
-                self.log_notice("Port init control: Initialized NPU_SI_SETTINGS_SYNC_STATUS for lport {}".format(lport))
-
-        self.log_notice("XCVRD INIT: Port init control fields initialized in STATE_DB PORT_TABLE")
 
     def remove_stale_transceiver_info(self, port_mapping_data):
         """
@@ -1103,8 +1091,6 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             self.xcvr_table_helper = CpoXcvrTableHelper(self.namespaces)
         else:
             self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
-
-        self.initialize_port_init_control_fields_in_port_table(port_mapping_data)
 
         # Remove the TRANSCEIVER_INFO table if the transceiver is absent.
         # This ensures stale entries are cleaned up when a transceiver is removed while xcvrd is not running.
