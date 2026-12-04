@@ -232,16 +232,29 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
         if self.skip_cmis_mgr:
             return False
 
-        asic_index = self.port_mapping.get_asic_id_for_logical_port(logical_port_name)
-        if asic_index is None:
-            self.log_warning("Got invalid asic index for {} while checking cmis init status".format(logical_port_name))
-            return False
+        pport_list = self.port_mapping.get_logical_to_physical(logical_port_name)
+        logical_ports = []
+        if pport_list:
+            for pport in pport_list:
+                pport_lports = self.port_mapping.get_physical_to_logical(pport)
+                if pport_lports:
+                    for lport in pport_lports:
+                        if lport not in logical_ports:
+                            logical_ports.append(lport)
+        if not logical_ports:
+            logical_ports = [logical_port_name]
 
-        cmis_state = common.get_cmis_state_from_state_db(logical_port_name, self.xcvr_table_helper.get_status_sw_tbl(asic_index))
-        if cmis_state not in common.CMIS_TERMINAL_STATES:
-            return True
-        else:
-            return False
+        for lport in logical_ports:
+            asic_index = self.port_mapping.get_asic_id_for_logical_port(lport)
+            if asic_index is None:
+                self.log_warning("Got invalid asic index for {} while checking cmis init status".format(lport))
+                continue
+
+            cmis_state = common.get_cmis_state_from_state_db(lport, self.xcvr_table_helper.get_status_sw_tbl(asic_index))
+            if cmis_state not in common.CMIS_TERMINAL_STATES:
+                return True
+
+        return False
 
     def is_port_dom_monitoring_disabled(self, logical_port_name):
         return self.get_dom_polling_from_config_db(logical_port_name) == 'disabled' or \
