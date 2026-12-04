@@ -6,6 +6,7 @@ members  = [
     "crates/pcied",
     "crates/pmon-common",
     "crates/psud",
+    "crates/stormond",
     "crates/syseepromd",
     "crates/thermalctld",
     "crates/ycabled",
