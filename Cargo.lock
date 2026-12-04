@@ -1577,6 +1577,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-stormond-rs"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "log",
+ "platform-api",
+ "platform-provider",
+ "pmon-common",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "sonic-syseepromd-rs"
 version = "1.0.0"
 dependencies = [
