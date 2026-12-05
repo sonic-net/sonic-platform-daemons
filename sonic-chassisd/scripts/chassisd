@@ -1364,13 +1364,15 @@ class SmartSwitchModuleUpdater(ModuleUpdater):
         """Set last_ready_time for a DPU in CHASSIS_STATE_DB."""
         self.dpu_state_table.hset(module_name, LAST_READY_TIME, get_formatted_time())
 
-    def _is_planned_transition_in_progress(self, module_name, module_index):
+    def _is_planned_transition_in_progress(self, module_name, module_index, suppress_unknown=True):
         """Check if a planned operation (shutdown/reboot) is in progress for this DPU.
 
         Uses the platform API get_module_state_transition() which handles
         timeout-based auto-clearing. Returns True when a non-recovery
         transition is active, suppressing auto-recovery.
         Ignores transition_type == TRANSITION_TYPE_RECOVERY so chassisd does not suppress itself.
+        Unknown types suppress recovery unless suppress_unknown is False.
+        Known planned transitions suppress warnings until cleared or timed out.
         """
         module = self.chassis.get_module(module_index)
         in_progress = try_get(module.get_module_state_transition, module_name, default=False)
@@ -1378,13 +1380,16 @@ class SmartSwitchModuleUpdater(ModuleUpdater):
             return False
         # Check transition_type — only suppress for non-recovery transitions
         try:
-            fvs = self.module_table.get(module_name)
+            fvs = self.module_table.get(module_name.upper())
             if isinstance(fvs, list) and fvs[0] is True:
-                fvs = dict(fvs[-1])
-                return fvs.get('transition_type') != TRANSITION_TYPE_RECOVERY
-        except Exception:
-            pass
-        return True
+                transition_type = dict(fvs[-1]).get('transition_type')
+                if transition_type == TRANSITION_TYPE_RECOVERY:
+                    return False
+                if transition_type in ('startup', 'shutdown', 'reboot', 'halt_services'):
+                    return True
+        except Exception as e:
+            self.log_error("{}: failed to read transition_type: {}".format(module_name, e))
+        return suppress_unknown
 
     def _enter_power_cycle_or_unrecoverable(self, module_name, module_index):
         """Attempt power-cycle; mark unrecoverable if reset_limit is reached."""
@@ -1566,7 +1571,7 @@ class SmartSwitchModuleUpdater(ModuleUpdater):
         unexpected_online = (
             admin_status != 'up'
             and oper_status == str(ModuleBase.MODULE_STATUS_ONLINE)
-            and not self._is_planned_transition_in_progress(name, module_index)
+            and not self._is_planned_transition_in_progress(name, module_index, suppress_unknown=False)
         )
         if unexpected_online:
             if not recovery.get('unexpected_online_warned'):

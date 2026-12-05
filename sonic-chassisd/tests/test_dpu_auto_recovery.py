@@ -368,6 +368,40 @@ class TestPlannedTransitionSuppression:
         # Don't set the field at all — get_module_state_transition returns False
         assert updater._is_planned_transition_in_progress("DPU0", 0) is False
 
+    @pytest.mark.parametrize("lookup_result", [
+        pytest.param(None, id="missing-entry"),
+        pytest.param([False, ()], id="failed-lookup"),
+        pytest.param([True, ()], id="missing-type"),
+        pytest.param([True, (('transition_type', 'unknown'),)], id="unknown-type"),
+        pytest.param(RuntimeError("lookup failed"), id="lookup-error"),
+    ])
+    def test_unknown_transition_still_suppresses_recovery(self, lookup_result):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        updater.dpu_recovery_state["DPU0"]['state'] = DPU_STATE_READY
+        set_dpu_states(updater, "DPU0", cp='down')
+
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=True), \
+             patch.object(updater, 'get_module_admin_status', return_value='up'), \
+             patch.object(updater, 'get_module_current_status', return_value=ModuleBase.MODULE_STATUS_ONLINE), \
+             patch.object(chassis.module_list[0], 'get_module_state_transition', return_value=True), \
+             patch.object(updater.module_table, 'get', side_effect=[lookup_result]), \
+             patch.object(updater, 'log_error'), \
+             patch.object(updater, '_enter_power_cycle_or_unrecoverable') as mock_power_cycle:
+            updater.update_dpu_recovery_state()
+
+        assert updater.dpu_recovery_state["DPU0"]['state'] == DPU_STATE_READY
+        mock_power_cycle.assert_not_called()
+
+    @pytest.mark.parametrize("module_name", ['dpu0', 'Dpu0'])
+    def test_recovery_transition_type_lookup_uses_uppercase_key(self, module_name):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        updater.module_table.hset("DPU0", "transition_type", TRANSITION_TYPE_RECOVERY)
+
+        with patch.object(chassis.module_list[0], 'get_module_state_transition', return_value=True):
+            assert updater._is_planned_transition_in_progress(module_name, 0) is False
+
 
 # ============================================================================
 # Test: State machine transitions — Booting → Ready
@@ -1190,6 +1224,38 @@ class TestUnexpectedOnlineDpu:
             module.set_admin_state_gracefully.assert_not_called()
             assert updater.get_module_current_status(module.get_name()) == ModuleBase.MODULE_STATUS_ONLINE
 
+    @pytest.mark.parametrize("lookup_result", [
+        pytest.param([True, (('transition_type', TRANSITION_TYPE_RECOVERY),)], id="recovery"),
+        pytest.param(None, id="recovery-missing-entry"),
+        pytest.param([False, ()], id="failed-lookup"),
+        pytest.param([True, ()], id="missing-type"),
+        pytest.param([True, (('transition_type', ''),)], id="empty-type"),
+        pytest.param([True, (('transition_type', 'unknown'),)], id="unknown-type"),
+        pytest.param(RuntimeError("lookup failed"), id="lookup-error"),
+    ])
+    def test_recovery_or_unknown_transition_warns_once(self, lookup_result):
+        chassis = create_chassis_with_dpus(1)
+        updater = create_updater(chassis)
+        set_dpu_states(updater, "DPU0")
+
+        with patch.object(updater, '_is_auto_recovery_enabled', return_value=True), \
+             patch.object(updater, 'get_module_admin_status', return_value='down'), \
+             patch.object(updater, 'get_module_current_status', return_value=ModuleBase.MODULE_STATUS_ONLINE), \
+             patch.object(chassis.module_list[0], 'get_module_state_transition', return_value=True), \
+             patch.object(updater.module_table, 'get', side_effect=[lookup_result, lookup_result]), \
+             patch.object(updater, 'log_error') as mock_error, \
+             patch.object(updater, 'log_warning') as mock_log:
+            for _ in range(2):
+                updater.update_dpu_recovery_state()
+
+        mock_log.assert_called_once_with(
+            "Unexpected: Module DPU0 is Online with admin_status=down; expected Offline")
+        if isinstance(lookup_result, Exception):
+            assert mock_error.call_count == 2
+            mock_error.assert_called_with("DPU0: failed to read transition_type: lookup failed")
+        else:
+            mock_error.assert_not_called()
+
     @pytest.mark.parametrize("admin_status,oper_status", [
         ('up', ModuleBase.MODULE_STATUS_ONLINE),
         ('down', ModuleBase.MODULE_STATUS_OFFLINE),
@@ -1247,13 +1313,14 @@ class TestUnexpectedOnlineDpu:
         assert mock_log.call_count == 2
 
     @pytest.mark.parametrize("admin_status", ['down', ModuleBase.MODULE_STATUS_EMPTY])
-    def test_planned_shutdown_suppresses_warning_until_complete(self, admin_status):
+    @pytest.mark.parametrize("transition_type", ['startup', 'shutdown', 'reboot', 'halt_services'])
+    def test_planned_transition_suppresses_warning_until_complete(self, admin_status, transition_type):
         chassis = create_chassis_with_dpus(1)
         updater = create_updater(chassis)
         updater.module_db_update()
         set_dpu_states(updater, "DPU0")
         module = chassis.module_list[0]
-        updater.module_table.hset("DPU0", "transition_type", "shutdown")
+        updater.module_table.hset("DPU0", "transition_type", transition_type)
 
         with patch.object(updater, '_is_auto_recovery_enabled', return_value=False), \
              patch.object(updater, 'get_module_admin_status', return_value=admin_status), \
