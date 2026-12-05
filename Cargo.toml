@@ -3,6 +3,7 @@
 # sonic-swss-common carries crates/ beside its C++.
 [workspace]
 members  = [
+    "crates/chassisd",
     "crates/pcied",
     "crates/pmon-common",
     "crates/psud",
@@ -17,8 +18,8 @@ resolver = "2"
 # sonic-swss and sonic-dash-ha take swss-common; Cargo.lock pins the commits.
 # sonic-buildimage builds against its own submodules instead (debian/rules).
 [workspace.dependencies]
-platform-api      = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "71e8d866494d1eae5d5310963301356c7bccc185" }
-platform-provider = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "71e8d866494d1eae5d5310963301356c7bccc185" }
+platform-api      = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "7cf55c7c3c3a83f5aae7003b276366b63ee7fb84" }
+platform-provider = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "7cf55c7c3c3a83f5aae7003b276366b63ee7fb84" }
 swss-common       = { git = "https://github.com/sonic-net/sonic-swss-common.git", rev = "60a1716be38d648c634ebffab547bbd5a67c8ef8" }
 
 # Profiles only take effect at the workspace root; cargo ignores them in a
