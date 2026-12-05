@@ -22,33 +22,56 @@ pub const APPL_DB: i32 = 0;
 /// Open the transceiver HAL: PyO3 → `sonic_platform.Platform().get_chassis()`.
 ///
 /// The shared provider owns vendor initialization and Python platform access.
-pub fn open_platform(which: PlatformImpl) -> Result<Platform> {
-    Ok(platform_provider::open("xcvrd", which)?)
+/// Preserves [`platform_api::PlatformError`] so callers can distinguish
+/// unrecoverable configuration errors (e.g. `NotSupported` for `--platform-api native`)
+/// from transient setup failures.
+pub fn open_platform(
+    which: PlatformImpl,
+) -> std::result::Result<Platform, platform_api::PlatformError> {
+    platform_provider::open("xcvrd", which)
 }
 
-/// Detect whether the current platform configures any CPO (Co-Packaged Optics)
-/// ports using static platform metadata (`sonic_py_common.device_info.get_cpo_data()`
+/// Detect whether the current platform declares CPO (Co-Packaged Optics) topology
+/// using static platform metadata (`sonic_py_common.device_info.get_cpo_data()`
 /// and `get_platform_json_data()`, with a direct `cpo.json` file fallback under the
 /// platform/HWSKU directories).
+///
+/// Returns `Ok(Some(cpo_ports))` whenever `cpo.json` declares CPO interfaces or
+/// devices — even if `physical_ports` is currently empty (e.g. ports deconfigured at
+/// startup) so the CPO guard cannot be bypassed by an empty initial CONFIG_DB.
+/// Returns `Ok(None)` when the platform has no CPO metadata.
 ///
 /// This intentionally avoids constructing a second `sonic_platform.Platform().get_chassis()`
 /// (the daemon already owns the single PyO3 platform instance via [`open_platform`]).
 ///
 /// Until Rust `xcvrd` supports CPO tasks (`CpoManagerTask`, `CpoDomInfoUpdateTask`,
-/// `CpoStateUpdateTask`), startup refuses to run on a platform that has CPO ports.
-pub fn detect_cpo_ports(physical_ports: &[usize]) -> Result<Vec<usize>> {
-    if physical_ports.is_empty() {
-        return Ok(Vec::new());
-    }
+/// `CpoStateUpdateTask`), startup refuses to run on a platform that declares CPO.
+pub fn detect_cpo_platform(physical_ports: &[usize]) -> Result<Option<Vec<usize>>> {
     let (cpo_data, platform_data) = load_cpo_and_platform_json()?;
     let Some(cpo_data) = cpo_data else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    Ok(cpo_ports_from_metadata(
+    if !cpo_topology_declared(&cpo_data) {
+        return Ok(None);
+    }
+    Ok(Some(cpo_ports_from_metadata(
         physical_ports,
         &cpo_data,
         platform_data.as_ref(),
-    ))
+    )))
+}
+
+/// Returns `true` when `cpo.json` declares non-empty CPO `interfaces` or `devices`.
+pub(crate) fn cpo_topology_declared(cpo_data: &serde_json::Value) -> bool {
+    let has_interfaces = cpo_data
+        .get("interfaces")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    let has_devices = cpo_data
+        .get("devices")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    has_interfaces || has_devices
 }
 
 /// Fallible JSON file lookup under HWSKU/platform directories for CPO detection.
@@ -354,7 +377,20 @@ mod tests {
             None
         )
         .is_empty());
-        assert!(cpo_ports_from_metadata(&[], &json!({"devices": {"OE1": {}}}), None).is_empty());
+        assert!(cpo_topology_declared(&json!({"devices": {"OE1": {}}})));
+        assert!(!cpo_topology_declared(&json!({})));
+        assert!(!cpo_topology_declared(
+            &json!({"devices": {}, "interfaces": {}})
+        ));
+    }
+
+    #[test]
+    fn open_platform_native_returns_not_supported() {
+        match open_platform(PlatformImpl::Native) {
+            Err(platform_api::PlatformError::NotSupported(_)) => {}
+            Err(e) => panic!("expected NotSupported for native platform API, got {e:?}"),
+            Ok(_) => panic!("expected NotSupported for native platform API, got Ok"),
+        }
     }
 
     #[test]
@@ -504,7 +540,7 @@ def get_cpo_data():
             patch.call_method0("__enter__").unwrap();
 
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let err = detect_cpo_ports(&[1]).unwrap_err();
+                let err = detect_cpo_platform(&[]).unwrap_err();
                 assert!(
                     err.to_string().contains("CPO metadata query failed"),
                     "unexpected error: {err}"

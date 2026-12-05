@@ -72,6 +72,10 @@ static SIGHUP_RECEIVED: AtomicBool = AtomicBool::new(false);
 /// Exit code when CPO ports are detected on the platform (unsupported in Rust xcvrd).
 const CPO_UNSUPPORTED_EXIT: i32 = 1;
 
+/// Exit code when the requested `--platform-api` implementation is not supported
+/// by this build (matches `thermalctld`'s `CHASSIS_GET_ERROR`).
+const PLATFORM_API_UNSUPPORTED_EXIT: i32 = 2;
+
 /// Why `serve()` returned. The reference `DaemonXcvrd.run` runs the daemon exactly once and
 /// then the process EXITS (`main` returns, or `sys.exit(SFP_SYSTEM_ERROR)`); it never loops
 /// back into a fresh boot. Distinguishing the outcomes lets [`run`] pick the right exit code
@@ -90,6 +94,9 @@ enum ServeOutcome {
     /// The platform exposes Co-Packaged Optics (CPO) ports, which Rust `xcvrd` does not
     /// yet support. Exit non-zero immediately without retrying.
     CpoUnsupported,
+    /// The requested `--platform-api` implementation (e.g. `native`) is not compiled
+    /// into this build. Exit non-zero immediately without retrying.
+    PlatformApiUnsupported,
 }
 
 /// Async-signal-safe handler: only touches an `AtomicBool` (no allocation / no locks).
@@ -185,6 +192,7 @@ fn decide_run_action(
         Ok(ServeOutcome::Shutdown) => RunAction::Exit(0),
         Ok(ServeOutcome::SfpSystemError) => RunAction::Exit(SFP_SYSTEM_ERROR),
         Ok(ServeOutcome::CpoUnsupported) => RunAction::Exit(CPO_UNSUPPORTED_EXIT),
+        Ok(ServeOutcome::PlatformApiUnsupported) => RunAction::Exit(PLATFORM_API_UNSUPPORTED_EXIT),
         Err(_) if shutdown_requested => RunAction::Exit(0),
         Err(_) => RunAction::Retry,
     }
@@ -371,7 +379,17 @@ pub fn run() -> ! {
 fn serve(args: &Args) -> Result<ServeOutcome, Box<dyn Error>> {
     let namespaces = env::front_end_namespaces()?;
 
-    let platform = Arc::new(env::open_platform(args.platform_api)?);
+    let platform = match env::open_platform(args.platform_api) {
+        Ok(p) => Arc::new(p),
+        Err(platform_api::PlatformError::NotSupported(msg)) => {
+            log::error!(
+                "Failed to initialise platform API `{}`: {msg}",
+                args.platform_api
+            );
+            return Ok(ServeOutcome::PlatformApiUnsupported);
+        }
+        Err(e) => return Err(crate::error::XcvrdError::from(e).into()),
+    };
     let hal: Arc<dyn Hal> = Arc::new(PlatformHal::from_platform(Arc::clone(&platform)));
     let table_helper = Arc::new(XcvrTableHelper::new(&namespaces)?);
 
@@ -394,11 +412,11 @@ fn serve(args: &Args) -> Result<ServeOutcome, Box<dyn Error>> {
         .map(|(p, _)| p)
         .collect();
 
-    // Until Rust xcvrd supports CPO tasks, refuse to run on a platform that exposes CPO ports.
-    let cpo_ports = env::detect_cpo_ports(&physical_ports)?;
-    if !cpo_ports.is_empty() {
+    // Until Rust xcvrd supports CPO tasks, refuse to run on a platform that declares CPO
+    // (checked even when physical_ports is initially empty so deconfigured ports cannot bypass it).
+    if let Some(cpo_ports) = env::detect_cpo_platform(&physical_ports)? {
         log::error!(
-            "CPO ports detected ({cpo_ports:?}), but Rust xcvrd does not yet support CPO; \
+            "CPO platform detected (ports={cpo_ports:?}), but Rust xcvrd does not yet support CPO; \
              use Python xcvrd on CPO platforms"
         );
         let _ = platform.notify_shutdown();
@@ -927,6 +945,11 @@ mod tests {
         assert_eq!(
             decide_run_action(&r, false),
             RunAction::Exit(CPO_UNSUPPORTED_EXIT)
+        );
+        let r: Result<ServeOutcome, Box<dyn Error>> = Ok(ServeOutcome::PlatformApiUnsupported);
+        assert_eq!(
+            decide_run_action(&r, false),
+            RunAction::Exit(PLATFORM_API_UNSUPPORTED_EXIT)
         );
     }
 

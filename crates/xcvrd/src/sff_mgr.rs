@@ -194,17 +194,22 @@ impl SffApi for BridgeSffApi {
         if !self.is_sff8636_module() {
             return None;
         }
-        // SFF-8636 §6.2.6 Extended Identifier (00h:129): bits 1:0 encode power classes
-        // 5-7, bit2 (0x04) power class 8, bits 7:6 power classes 1-4.
+        // SFF-8636 §6.2.6 Extended Identifier (00h:129), matching Python
+        // Sff8636MemMap (`sff8636.py` L34-L40) and `Sff8636Codes.POWER_CLASSES`:
+        // mask bits 0, 1, 5, 6, 7 (0xE3); bit 2 is Rx CDR, bit 3 is Tx CDR,
+        // bit 4 is CLEI code.
         let b = self.read_byte(SFF_POWER_CLASS_OFFSET)?;
-        let class = if b & 0x03 != 0 {
-            4 + (b & 0x03) as i64 // 5, 6 or 7
-        } else if b & 0x04 != 0 {
-            8
-        } else {
-            ((b >> 6) & 0x03) as i64 + 1 // 1..4
-        };
-        Some(class)
+        match b & 0xE3 {
+            0x00 => Some(1), // 0: Power Class 1 Module (1.5W max.)
+            0x40 => Some(2), // 64: Power Class 2 Module (2.0W max.)
+            0x80 => Some(3), // 128: Power Class 3 Module (2.5W max.)
+            0xC0 => Some(4), // 192: Power Class 4 Module (3.5W max.)
+            0xC1 => Some(5), // 193: Power Class 5 Module (4.0W max.)
+            0xC2 => Some(6), // 194: Power Class 6 Module (4.5W max.)
+            0xC3 => Some(7), // 195: Power Class 7 Module (5.0W max.)
+            0x20 => Some(8), // 32: Power Class 8 Module
+            _ => None,
+        }
     }
 
     fn set_high_power_class(&self, power_class: i64, enable: bool) -> Option<bool> {
@@ -228,9 +233,10 @@ impl SffApi for BridgeSffApi {
         if !self.is_sff8636_module() {
             return false;
         }
-        // Mirror Python Sff8636Api.get_lpmode_support(): Power Class 1 modules do not
-        // support low-power mode (returns get_power_class() != 1).
-        self.get_power_class() != Some(1)
+        // Mirror Python Sff8636Api.get_lpmode_support(): return false when 00h:129
+        // cannot be read, and false for Power Class 1 modules (which do not support
+        // low-power mode).
+        matches!(self.get_power_class(), Some(c) if c != 1)
     }
 
     fn set_lpmode(&self, lpmode: bool) -> bool {
@@ -1426,22 +1432,28 @@ mod tests {
     // ---- BridgeSffApi::get_power_class — SFF-8636 §6.2.6 Extended Identifier decode ----
     #[test]
     fn test_bridge_get_power_class_decode() {
-        // bits 7:6 encode classes 1-4 when the low/class-8 bits are clear.
-        assert_eq!(bridge_with_ext_id(0x00).get_power_class(), Some(1)); // 00b
-        assert_eq!(bridge_with_ext_id(0x40).get_power_class(), Some(2)); // 01b
-        assert_eq!(bridge_with_ext_id(0x80).get_power_class(), Some(3)); // 10b
-        assert_eq!(bridge_with_ext_id(0xC0).get_power_class(), Some(4)); // 11b (emulator default)
-                                                                         // bits 1:0 raise the class to 5/6/7 (0xC1 == the harness POWER_CLASS_5_VALUE 193).
-        assert_eq!(bridge_with_ext_id(0xC1).get_power_class(), Some(5));
-        assert_eq!(bridge_with_ext_id(0xC2).get_power_class(), Some(6));
-        assert_eq!(bridge_with_ext_id(0xC3).get_power_class(), Some(7));
-        // bit2 marks class 8 (max power declared in 00h:107); CLASS_8 -> 0xC4.
-        assert_eq!(bridge_with_ext_id(0xC4).get_power_class(), Some(8));
-        // Unreadable 00h:129 mirrors the Python `None` return (log + skip).
-        assert_eq!(
-            BridgeSffApi::new(Box::new(MockSfp::present())).get_power_class(),
-            None
-        );
+        // SFF-8636 00h:129 masked to bits 0,1,5,6,7 (0xE3), matching Sff8636Codes.POWER_CLASSES.
+        assert_eq!(bridge_with_ext_id(0x00).get_power_class(), Some(1)); // 0
+        assert_eq!(bridge_with_ext_id(0x40).get_power_class(), Some(2)); // 64
+        assert_eq!(bridge_with_ext_id(0x80).get_power_class(), Some(3)); // 128
+        assert_eq!(bridge_with_ext_id(0xC0).get_power_class(), Some(4)); // 192 (emulator default)
+        assert_eq!(bridge_with_ext_id(0xC1).get_power_class(), Some(5)); // 193
+        assert_eq!(bridge_with_ext_id(0xC2).get_power_class(), Some(6)); // 194
+        assert_eq!(bridge_with_ext_id(0xC3).get_power_class(), Some(7)); // 195
+                                                                         // bit5 (0x20 == 32) marks Power Class 8.
+        assert_eq!(bridge_with_ext_id(0x20).get_power_class(), Some(8));
+        // Bits 2 (Rx CDR), 3 (Tx CDR), and 4 (CLEI) must be ignored when decoding power class.
+        assert_eq!(bridge_with_ext_id(0xCC).get_power_class(), Some(4)); // class 4 + Tx/Rx CDR
+        assert_eq!(bridge_with_ext_id(0x0C).get_power_class(), Some(1)); // class 1 + Tx/Rx CDR
+        assert_eq!(bridge_with_ext_id(0xC4).get_power_class(), Some(4)); // class 4 + Rx CDR
+        assert_eq!(bridge_with_ext_id(0x2C).get_power_class(), Some(8)); // class 8 + Tx/Rx CDR
+                                                                         // Reserved/unlisted combinations return None (matches Python "Unknown").
+        assert_eq!(bridge_with_ext_id(0xE0).get_power_class(), None);
+        assert_eq!(bridge_with_ext_id(0x01).get_power_class(), None);
+        // Unreadable 00h:129 mirrors Python `None` from get_power_class() and `False` from get_lpmode_support().
+        let unreadable = BridgeSffApi::new(Box::new(MockSfp::present()));
+        assert_eq!(unreadable.get_power_class(), None);
+        assert!(!unreadable.get_lpmode_support());
     }
 
     // ---- BridgeSffApi::set_high_power_class — 00h:93 read-modify-write of bit2/bit3 ----
@@ -1507,12 +1519,12 @@ mod tests {
     // ---- enable_high_power_class over BridgeSffApi: the e2e assertion, at unit level ----
     #[test]
     fn test_enable_high_power_class_via_bridge_class8_sets_00h93_bit2() {
-        // A class-8 SFF module (00h:129 = 0xC4) must get High Power Class Enable set on
+        // A class-8 SFF module (00h:129 = 0x20, bit5) must get High Power Class Enable set on
         // bring-up — exactly what test_sff_high_power_class_enabled asserts via the
         // Monitor trace (`any(v & HIGH_POWER_CLASS_5_7_BIT for v in vals)`).
         let task = bare_task();
         let mock = MockSfp::present()
-            .with_eeprom(SFF_POWER_CLASS_OFFSET, 0xC4)
+            .with_eeprom(SFF_POWER_CLASS_OFFSET, 0x20)
             .with_eeprom(SFF_LPMODE_HP_CTRL_OFFSET, 0x00);
         let writes = mock.eeprom_writes.clone();
         let api = BridgeSffApi::new(Box::new(mock));
@@ -1521,8 +1533,9 @@ mod tests {
         assert!(
             w.iter().any(|(off, data)| *off == SFF_LPMODE_HP_CTRL_OFFSET
                 && !data.is_empty()
-                && data[0] & SFF_HIGH_POWER_CLASS_5_7_BIT != 0),
-            "no 00h:93 write set High Power Class Enable (bit2); writes={w:?}"
+                && data[0] & (SFF_HIGH_POWER_CLASS_5_7_BIT | SFF_HIGH_POWER_CLASS_8_BIT)
+                    == (SFF_HIGH_POWER_CLASS_5_7_BIT | SFF_HIGH_POWER_CLASS_8_BIT)),
+            "no 00h:93 write set High Power Class Enable (bit2|bit3); writes={w:?}"
         );
     }
 
