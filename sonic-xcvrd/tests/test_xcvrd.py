@@ -3185,6 +3185,39 @@ class TestXcvrdScript(object):
         assert mock_xcvr_api.set_high_power_class.call_count == 1
 
     @patch('xcvrd.xcvrd.helper_logger')
+    @patch('xcvrd.sff_mgr.PortChangeObserver')
+    @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
+    def test_SffManagerTask_skips_cpo_port_in_task_worker(self, mock_chassis, mock_observer, mock_logger):
+        mock_observer.return_value.handle_port_update_event = MagicMock(side_effect=[True, False])
+
+        mock_cpo = MagicMock()
+        mock_chassis.get_cpo = MagicMock(return_value=mock_cpo)
+        mock_chassis.get_sfp = MagicMock(return_value=None)
+
+        sff_manager_task = SffManagerTask(DEFAULT_NAMESPACE,
+                                          threading.Event(),
+                                          mock_chassis,
+                                          mock_logger)
+        sff_manager_task.port_dict['Ethernet0'] = {
+            'index': 1,
+            'type': 'CPO',
+            'subport': '0',
+            'lanes': ['1', '2', '3', '4'],
+            'host_tx_ready': 'true',
+            'admin_status': 'up',
+            'asic_id': 0
+        }
+        sff_manager_task.get_host_tx_status = MagicMock()
+        sff_manager_task.task_stopping_event.is_set = MagicMock(side_effect=[False, False, True])
+
+        sff_manager_task.task_worker()
+
+        mock_chassis.get_sfp.assert_not_called()
+        assert mock_cpo.mock_calls == []
+        mock_logger.log_error.assert_not_called()
+        sff_manager_task.get_host_tx_status.assert_not_called()
+
+    @patch('xcvrd.xcvrd.helper_logger')
     @patch('xcvrd.xcvrd.platform_chassis')
     @patch('xcvrd.sff_mgr.PortChangeObserver', MagicMock(handle_port_update_event=MagicMock()))
     def test_SffManagerTask_task_worker(self, mock_chassis, mock_logger):

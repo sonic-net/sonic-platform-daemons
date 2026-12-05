@@ -21,7 +21,7 @@ resolver = "2"
 [workspace.dependencies]
 platform-api      = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "5b237c020662cdd9d4864c1499deaacb82a2dfa6" }
 platform-provider = { git = "https://github.com/sonic-net/sonic-platform-common.git", rev = "5b237c020662cdd9d4864c1499deaacb82a2dfa6" }
-swss-common       = { git = "https://github.com/sonic-net/sonic-swss-common.git", rev = "0b85b5167f2349e0a631b8d1ef93b810d7e4e4c2" }
+swss-common       = { git = "https://github.com/sonic-net/sonic-swss-common.git", rev = "445c9a504abdb57894e8239d4ca7621a57c2823f" }
 
 # Profiles only take effect at the workspace root; cargo ignores them in a
 # member manifest.  panic = "unwind" so that a panic ends only the thread it
