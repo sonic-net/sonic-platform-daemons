@@ -879,6 +879,9 @@ class TestCpoDomInfoUpdateTask:
         devices[2].elsfp.get_api.return_value.get_non_banked_elsfp_status_flags.assert_not_called()
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_dom_flags.assert_not_called()
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_not_called()
+        # The clear-on-read lane flags are read once and that snapshot gates the status codes
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
+            status_flags={'fault_flag_lane1': 'els_lane1'})
         assert published[('Ethernet8', task.xcvr_table_helper.get_els_firmware_info_tbl(0))] == \
             {'active_firmware': 'els_module1'}
         assert published[('Ethernet8', task.xcvr_table_helper.get_els_dom_flag_tbl(0))] == \
@@ -887,6 +890,19 @@ class TestCpoDomInfoUpdateTask:
             {'module_state': 'els_module1', 'state_lane1': 'els_lane1'}
         assert published[('Ethernet16', task.xcvr_table_helper.get_els_status_flag_tbl(0))] == \
             {'lane_summary_fault': 'els_module1', 'fault_flag_lane1': 'els_lane1'}
+
+    def test_failed_lane_flag_read_still_publishes_the_els_status(self):
+        devices = self.make_devices()
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status_flags.return_value = None
+        task = self.make_task(devices)
+        published = self.run_collect_and_publish(task)
+
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
+            status_flags=None)
+        for port in ('Ethernet0', 'Ethernet8', 'Ethernet16'):
+            assert (port, task.xcvr_table_helper.get_els_status_tbl(0)) in published
+            assert (port, task.xcvr_table_helper.get_els_status_flag_tbl(0)) not in published
+            assert (port, task.xcvr_table_helper.get_els_dom_tbl(0)) in published
 
     def test_firmware_info_is_published_to_every_subport(self):
         task = self.make_task(self.make_devices())
