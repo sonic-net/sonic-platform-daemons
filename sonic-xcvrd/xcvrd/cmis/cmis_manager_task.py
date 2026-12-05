@@ -1401,6 +1401,12 @@ class CmisManagerTask(threading.Thread):
                 self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
 
         except Exception as e:
+            # Transient EEPROM read failures can surface as TypeError in platform APIs.
+            if isinstance(e, TypeError) and retries < self.CMIS_MAX_RETRIES:
+                self.log_notice("{}: retrying CMIS initialization after {!r} (retry {}/{})".format(
+                    lport, e, retries + 1, self.CMIS_MAX_RETRIES))
+                self.force_cmis_reinit(lport, retries + 1)
+                return
             self.log_error("{}: internal errors due to {}".format(lport, e))
             common.log_exception_traceback()
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)

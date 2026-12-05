@@ -4177,6 +4177,74 @@ class TestXcvrdScript(object):
                                        'appl': 1, 'host_lanes_mask': 0x0f, 'cmis_retries': 0}
         return task
 
+    def test_CmisManagerTask_application_read_exception_recovery(self):
+        mock_xcvr_api = MagicMock()
+        mock_xcvr_api.is_flat_memory.return_value = False
+        mock_xcvr_api.is_coherent_module.return_value = False
+        mock_xcvr_api.get_application.side_effect = [
+            1, TypeError("unsupported operand type(s) for >>: 'NoneType' and 'int'"),
+            1, 1, 1, 1
+        ]
+        mock_xcvr_api.get_datapath_state.return_value = self.DEFAULT_DP_STATE
+        mock_xcvr_api.get_config_datapath_hostlane_status.return_value = self.DEFAULT_CONFIG_STATUS
+        task = self._ap_conf_task(mock_xcvr_api)
+        task.log_notice = MagicMock()
+        task.port_dict['Ethernet0']['cmis_expired'] = datetime.datetime.now()
+        task.is_warm_restart_for_lport = MagicMock(return_value=True)
+        task.post_port_active_apsel_to_db = MagicMock()
+
+        with patch.object(common, 'get_cmis_state_from_state_db',
+                          return_value=CMIS_STATE_DP_PRE_INIT_CHECK), \
+             patch.object(common, 'log_exception_traceback') as mock_traceback:
+            task.process_cmis_state_machine('Ethernet0')
+
+            task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+                'Ethernet0', CMIS_STATE_INSERTED)
+            assert task.port_dict['Ethernet0']['cmis_retries'] == 1
+            assert task.port_dict['Ethernet0']['cmis_expired'] is None
+            task.log_error.assert_not_called()
+            mock_traceback.assert_not_called()
+
+            task.update_port_transceiver_status_table_sw_cmis_state.reset_mock()
+            task.process_cmis_state_machine('Ethernet0')
+
+            task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+                'Ethernet0', CMIS_STATE_READY)
+            task.log_error.assert_not_called()
+            mock_traceback.assert_not_called()
+
+        mock_xcvr_api.set_application.assert_not_called()
+        mock_xcvr_api.set_datapath_deinit.assert_not_called()
+        assert not task.main_thread_stop_event.is_set()
+
+    @pytest.mark.parametrize("state, handler", [
+        (CMIS_STATE_INSERTED, 'handle_cmis_inserted_state'),
+        (CMIS_STATE_DP_PRE_INIT_CHECK, 'handle_cmis_dp_pre_init_check_state'),
+    ])
+    def test_CmisManagerTask_type_error_retry_limit(self, state, handler):
+        task = self._ap_conf_task(MagicMock())
+        task.log_notice = MagicMock()
+        setattr(task, handler, MagicMock(side_effect=TypeError('EEPROM read failed')))
+
+        with patch.object(common, 'get_cmis_state_from_state_db', return_value=state), \
+             patch.object(common, 'log_exception_traceback') as mock_traceback:
+            for retry in range(1, task.CMIS_MAX_RETRIES + 1):
+                task.process_cmis_state_machine('Ethernet0')
+                assert task.port_dict['Ethernet0']['cmis_retries'] == retry
+                task.update_port_transceiver_status_table_sw_cmis_state.assert_called_with(
+                    'Ethernet0', CMIS_STATE_INSERTED)
+                task.log_error.assert_not_called()
+                mock_traceback.assert_not_called()
+
+            task.process_cmis_state_machine('Ethernet0')
+
+            task.update_port_transceiver_status_table_sw_cmis_state.assert_called_with(
+                'Ethernet0', CMIS_STATE_FAILED)
+            task.log_error.assert_called_once()
+            mock_traceback.assert_called_once()
+            assert getattr(task, handler).call_count == task.CMIS_MAX_RETRIES + 1
+            assert not task.main_thread_stop_event.is_set()
+
     @staticmethod
     def _ap_conf_api(api=None):
         api = api or MagicMock()
