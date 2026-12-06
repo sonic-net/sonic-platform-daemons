@@ -880,6 +880,7 @@ class TestCpoDomInfoUpdateTask:
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_dom_flags.assert_not_called()
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_not_called()
         # The clear-on-read lane flags are read once and that snapshot gates the status codes
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_called_once()
         devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
             status_flags={'fault_flag_lane1': 'els_lane1'})
         assert published[('Ethernet8', task.xcvr_table_helper.get_els_firmware_info_tbl(0))] == \
