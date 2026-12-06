@@ -338,6 +338,11 @@ class CpoDomInfoUpdateTask(DomInfoUpdateTask):
         Module-scope flags are clear-on-read for the whole device, so they are
         read once, through the first pollable member port's API, and the snapshot
         is published for every member.
+
+        The lane fault and warning flags read here are cleared for the next poll,
+        so the status is published too, with its lane codes gated by the same
+        snapshot; otherwise the code of a fault seen only here would never be
+        reported.
         """
         elsfp_module_flags = None
         elsfp_bank_flags = {}
@@ -358,13 +363,16 @@ class CpoDomInfoUpdateTask(DomInfoUpdateTask):
                 if elsfp_module_flags is None:
                     elsfp_module_flags = {
                         'dom_flags': elsfp_api.get_non_banked_elsfp_dom_flags(),
+                        'status': elsfp_api.get_non_banked_elsfp_status(),
                         'status_flags': elsfp_api.get_non_banked_elsfp_status_flags(),
                     }
                 bank_key = min(common.get_elsfp_bank_sibling_pports(physical_port))
                 if bank_key not in elsfp_bank_flags:
+                    status_flags = elsfp_api.get_banked_elsfp_status_flags()
                     elsfp_bank_flags[bank_key] = {
                         'dom_flags': elsfp_api.get_banked_elsfp_dom_flags(),
-                        'status_flags': elsfp_api.get_banked_elsfp_status_flags(),
+                        'status': elsfp_api.get_banked_elsfp_status(status_flags=status_flags),
+                        'status_flags': status_flags,
                     }
                 self._publish_flags(logical_port_name, self.xcvr_table_helper.get_els_dom_flag_tables(asic_index),
                                     "ELS DOM flags", elsfp_module_flags['dom_flags'],
@@ -372,6 +380,9 @@ class CpoDomInfoUpdateTask(DomInfoUpdateTask):
                 self._publish_flags(logical_port_name, self.xcvr_table_helper.get_els_status_flag_tables(asic_index),
                                     "ELS Status flags", elsfp_module_flags['status_flags'],
                                     elsfp_bank_flags[bank_key]['status_flags'])
+                self._publish_values(logical_port_name, self.xcvr_table_helper.get_els_status_tbl(asic_index),
+                                     "ELS Status", elsfp_module_flags['status'],
+                                     elsfp_bank_flags[bank_key]['status'])
             except (KeyError, TypeError) as e:
                 self.log_warning("Got exception {} while processing ELSFP flags of {} for port {}, ignored".format(repr(e), device_id, logical_port_name))
 
