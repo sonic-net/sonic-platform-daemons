@@ -1666,9 +1666,11 @@ SFF_ATTRS = {'type': 'QSFP28', 'subport': '0', 'lanes': '1,2,3,4', 'host_tx_read
 
 
 def make_sff_task(namespaces, reg, sfps):
-    """SFF manager whose chassis serves the sfp mocks in `sfps` ({pport: mock})."""
+    """SFF manager whose chassis serves the sfp mocks in `sfps` ({pport: mock}) and has no CPO port."""
     chassis = MagicMock()
     chassis.get_sfp = MagicMock(side_effect=lambda pport: sfps[pport])
+    chassis.get_cpo = MagicMock(return_value=None)
+    common.platform_chassis = chassis
     with pin_multi_asic(namespaces), patch('xcvrd.sff_mgr.XcvrTableHelper', MagicMock()):
         task = SffManagerTask(namespaces, threading.Event(), chassis, MagicMock(), asic_readiness=reg)
     return task, chassis
