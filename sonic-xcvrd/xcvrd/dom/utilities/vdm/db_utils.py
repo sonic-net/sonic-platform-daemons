@@ -18,8 +18,11 @@ class VDMDBUtils(DBUtils):
     def __init__(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
         super().__init__(port_obj_dict, port_mapping, task_stopping_event, logger)
         self.xcvr_table_helper = xcvr_table_helper
-        self.vdm_utils = VDMUtils(self.port_obj_dict, logger)
+        self.vdm_utils = self.create_vdm_utils(self.port_obj_dict, logger)
         self.logger = logger
+
+    def create_vdm_utils(self, port_obj_dict, logger):
+        return VDMUtils(port_obj_dict, logger)
 
     def post_port_vdm_real_values_from_dict_to_db(self, logical_port_name, vdm_real_values_dict):
         """
@@ -94,10 +97,7 @@ class VDMDBUtils(DBUtils):
                             asic_id = self.port_mapping.get_asic_id_for_logical_port(logical_port_name)
                             self._update_flag_metadata_tables(logical_port_name, threshold_value_dict,
                                                              vdm_values_dict_update_time,
-                                                             self.xcvr_table_helper.get_vdm_flag_tbl(asic_id, threshold_type),
-                                                             self.xcvr_table_helper.get_vdm_flag_change_count_tbl(asic_id, threshold_type),
-                                                             self.xcvr_table_helper.get_vdm_flag_set_time_tbl(asic_id, threshold_type),
-                                                             self.xcvr_table_helper.get_vdm_flag_clear_time_tbl(asic_id, threshold_type),
+                                                             *self.xcvr_table_helper.get_vdm_flag_tables(asic_id, threshold_type),
                                                              f"VDM {threshold_type}")
 
                 if db_cache is not None:

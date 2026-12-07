@@ -14,43 +14,49 @@ class VDMUtils:
         self.sfp_obj_dict = sfp_obj_dict
         self.logger = logger
 
+    def _get_vdm_obj(self, physical_port):
+        """
+        The object whose VDM methods are called for the port: the SFP object.
+        """
+        return self.sfp_obj_dict[physical_port]
+
     def is_transceiver_vdm_supported(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].is_transceiver_vdm_supported()
-        except (NotImplementedError):
+            return self._get_vdm_obj(physical_port).is_transceiver_vdm_supported()
+        except (NotImplementedError, AttributeError):
             return False
 
     def is_vdm_statistic_supported(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].is_vdm_statistic_supported()
+            return self._get_vdm_obj(physical_port).is_vdm_statistic_supported()
         except (NotImplementedError, AttributeError):
             return False
 
     def get_vdm_real_values_basic(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].get_transceiver_vdm_real_value_basic()
+            return self._get_vdm_obj(physical_port).get_transceiver_vdm_real_value_basic()
         except (NotImplementedError, AttributeError):
             self.logger.log_error(f"Failed to get VDM basic real values for port {physical_port}")
             return {}
 
     def get_vdm_real_values_statistic(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].get_transceiver_vdm_real_value_statistic()
+            return self._get_vdm_obj(physical_port).get_transceiver_vdm_real_value_statistic()
         except (NotImplementedError, AttributeError):
             self.logger.log_error(f"Failed to get VDM statistic real values for port {physical_port}")
             return {}
 
     def get_vdm_flags(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].get_transceiver_vdm_flags()
-        except (NotImplementedError):
+            return self._get_vdm_obj(physical_port).get_transceiver_vdm_flags()
+        except (NotImplementedError, AttributeError):
             self.logger.log_error(f"Failed to get VDM flags for port {physical_port}")
             return {}
 
     def get_vdm_thresholds(self, physical_port):
         try:
-            return self.sfp_obj_dict[physical_port].get_transceiver_vdm_thresholds()
-        except (NotImplementedError):
+            return self._get_vdm_obj(physical_port).get_transceiver_vdm_thresholds()
+        except (NotImplementedError, AttributeError):
             return {}
 
     @contextmanager
@@ -113,8 +119,13 @@ class VDMUtils:
             self.logger.log_error(f"Freeze VDM stats failed: {physical_port} not found in sfp_obj_dict")
             return False
 
-        return self._vdm_action_and_confirm(physical_port, sfp.freeze_vdm_stats,
-                                            sfp.get_vdm_freeze_status, "freeze")
+        vdm_obj = self._get_vdm_obj(physical_port)
+        if not vdm_obj:
+            self.logger.log_error(f"Freeze VDM stats failed: no xcvr api for port {physical_port}")
+            return False
+
+        return self._vdm_action_and_confirm(physical_port, vdm_obj.freeze_vdm_stats,
+                                            vdm_obj.get_vdm_freeze_status, "freeze")
 
     def _unfreeze_vdm_stats_and_confirm(self, physical_port):
         """
@@ -129,5 +140,10 @@ class VDMUtils:
             self.logger.log_error(f"Unfreeze VDM stats failed: {physical_port} not found in sfp_obj_dict")
             return False
 
-        return self._vdm_action_and_confirm(physical_port, sfp.unfreeze_vdm_stats,
-                                            sfp.get_vdm_unfreeze_status, "unfreeze")
+        vdm_obj = self._get_vdm_obj(physical_port)
+        if not vdm_obj:
+            self.logger.log_error(f"Unfreeze VDM stats failed: no xcvr api for port {physical_port}")
+            return False
+
+        return self._vdm_action_and_confirm(physical_port, vdm_obj.unfreeze_vdm_stats,
+                                            vdm_obj.get_vdm_unfreeze_status, "unfreeze")
