@@ -142,6 +142,11 @@ class TestFanUpdater(object):
     """
     Test cases to cover functionality in FanUpdater class
     """
+    @mock.patch.object(daemon_base, "db_connect")
+    def test_redis_connections(self, connect):
+        thermalctld.FanUpdater(MockChassis(), threading.Event())
+        connect.assert_called_once_with("STATE_DB", use_tcp=False, authenticate=True)
+
     @mock.patch('thermalctld.try_get', mock.MagicMock(return_value=thermalctld.NOT_AVAILABLE))
     @mock.patch('thermalctld.update_entity_info', mock.MagicMock())
     def test_refresh_fan_drawer_status_fan_drawer_get_name_not_impl(self):
@@ -468,6 +473,14 @@ def _assert_none_platform_values_are_str_none(table_mock, none_capable_fields):
 
 
 class TestLiquidCoolingUpdater(object):
+    @mock.patch.object(daemon_base, "db_connect")
+    def test_redis_connections(self, connect):
+        thermalctld.LiquidCoolingUpdater(MockChassis(), 0.5)
+        assert connect.call_args_list == [
+            mock.call("STATE_DB", use_tcp=False, authenticate=True),
+            mock.call("CONFIG_DB", use_tcp=False),
+        ]
+
     def test_swsscommon_field_value_pairs_rejects_non_string_values(self):
         """
         Document the swsscommon constraint guarded by
@@ -2134,6 +2147,11 @@ class TestTemperatureUpdater(object):
     """
     Test cases to cover functionality in TemperatureUpdater class
     """
+    @mock.patch.object(daemon_base, "db_connect")
+    def test_redis_connections(self, connect):
+        thermalctld.TemperatureUpdater(MockChassis(), threading.Event())
+        connect.assert_called_once_with("STATE_DB", use_tcp=False, authenticate=True)
+
     def test_deinit(self):
         chassis = MockChassis()
         temp_updater = thermalctld.TemperatureUpdater(chassis, threading.Event())
