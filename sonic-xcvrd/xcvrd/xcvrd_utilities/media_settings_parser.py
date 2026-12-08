@@ -602,44 +602,38 @@ def notify_si_settings_default(logical_port_name, xcvr_table_helper, port_mappin
 
 
 def notify_media_setting(logical_port_name, transceiver_dict,
-                         xcvr_table_helper, port_mapping, is_boot_scan=False):
+                         xcvr_table_helper, port_mapping, protect_retained_up=False,
+                         gave_up_this_run=False):
 
     if not xcvr_table_helper:
         helper_logger.log_error("Notify media setting: xcvr_table_helper "
                                 "not initialized for lport {}".format(logical_port_name))
         return
 
-    # Fire-once (warm-safe). A terminal value means already published (this run or warm-retained):
-    # NOTIFIED is hard - never re-publish it, re-publishing on a warm restart could make orchagent
-    # reprogram serdes on an up MAC. UNAVAIL is soft - fall through so a later successful read can
-    # upgrade the port to NOTIFIED; the UNAVAIL-publishing paths below are no-ops when the field is
-    # already UNAVAIL, so this stays warm-safe and churn-free.
+    # Publish-once: a terminal field means already published. NOTIFIED is hard - never re-publish (a warm
+    # restart would re-reprogram serdes on an up MAC). UNAVAIL is soft - fall through so a later read can
+    # upgrade to NOTIFIED (the retained-up guard below stops that from flapping a retained-up MAC).
     if not xcvr_table_helper.is_si_settings_update_required(logical_port_name, port_mapping):
         if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) != SI_SETTINGS_UNAVAIL_VALUE:
             helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
                                      "skipping re-publish".format(logical_port_name))
             return
 
-    # Warm-upgrade guard (one-shot, boot-present ports only): a warm boot from an image that never
-    # wrote si_settings_notification (pre-fire-once / NPU_SI) leaves the field absent while the MAC
-    # stays up (host_tx_ready 'true', retained in STATE_DB). Publishing NOTIFIED then carries serdes
-    # FVs that orchagent would use to reprogram - and bounce - the live MAC. Publish UNAVAIL instead:
-    # it releases the gate with no serdes, so no flap. This is decided once at xcvrd start, so it is
-    # gated on is_boot_scan (only the boot scan over ports present then passes it). A later SFP insert
-    # is never a warm-upgrade retained-up port, so it takes the normal path and gets NOTIFIED - without
-    # is_boot_scan the warm-restore flag would stay set for the whole uptime (restore_count clears only
-    # on a cold start) and wrongly give every post-reboot insert UNAVAIL. Warm only - a fast reboot
-    # re-inits the ASIC (MAC down), so NOTIFIED is safe and required there.
+    # Retained-up guard. On a replay publish (protect_retained_up: boot scan, retry, logical-port re-add),
+    # don't stamp NOTIFIED over an already-up MAC whose field is absent/UNAVAIL (warm-upgrade, or UNAVAIL
+    # retained across a restart) - orchagent would reprogram serdes and bounce it; publish UNAVAIL instead.
+    # NOTIFIED is still correct for this run's own give-up (gave_up_this_run), a fast reboot (MAC down),
+    # and a physical insert (no flag - wants the new module's serdes).
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
-    if is_boot_scan and asic_index is not None:
+    if protect_retained_up and not gave_up_this_run and asic_index is not None:
         ns = common.get_namespace_from_asic_id(asic_index)
-        if (common.is_syncd_warm_restore_complete(ns)
-                and not common.is_fast_reboot_enabled(ns)
-                and xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
+        if (not common.is_fast_reboot_enabled(ns)
+                and xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping)
+                    in (None, SI_SETTINGS_UNAVAIL_VALUE)
                 and xcvr_table_helper.get_state_db_port_table_val_by_key(
                     logical_port_name, port_mapping, 'host_tx_ready') == 'true'):
-            helper_logger.log_notice("Notify media setting: warm upgrade, MAC up and no SI field for "
-                                     "lport {}; publishing SI_SETTINGS_UNAVAIL to avoid a flap"
+            helper_logger.log_notice("Notify media setting: MAC up with no fresh SI for lport {}; "
+                                     "publishing SI_SETTINGS_UNAVAIL to avoid a flap"
                                      .format(logical_port_name))
             notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
             return

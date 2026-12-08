@@ -158,11 +158,10 @@ def waiting_time_compensation_with_sleep(time_start, time_to_wait):
 
 class SfpStateUpdateTask(threading.Thread):
     RETRY_EEPROM_READING_INTERVAL = 60
-    # Give up holding orchagent's SI admin gate after this many failed EEPROM reads of a present
-    # module (the boot/insert read is the first). At the 60s retry interval this caps the gate hold
-    # at ~60s: on give-up publish SI_SETTINGS_UNAVAIL (the port comes up on default serdes) and keep
-    # retrying, so a later successful read upgrades the port to NOTIFIED.
-    SI_EEPROM_GIVEUP_ATTEMPTS = 2
+    # Give up holding orchagent's SI admin gate once a present module's EEPROM has stayed unreadable this
+    # long (per port, from the first failed read): publish SI_SETTINGS_UNAVAIL (port comes up on default
+    # serdes) and keep retrying - a later successful read upgrades it to NOTIFIED.
+    SI_EEPROM_GIVEUP_HOLD_SECS = RETRY_EEPROM_READING_INTERVAL
     SYSLOG_IDENTIFIER = SYSLOG_IDENTIFIER_SFPSTATEUPDATETASK
 
     def __init__(self, namespaces, port_mapping, port_obj_dict, main_thread_stop_event, sfp_error_event):
@@ -175,8 +174,11 @@ class SfpStateUpdateTask(threading.Thread):
         self.port_mapping = copy.deepcopy(port_mapping)
         # A set to hold those logical port name who fail to read EEPROM
         self.retry_eeprom_set = set()
-        # Per-port failed-EEPROM-read count, to bound the SI admin-gate hold (SI_EEPROM_GIVEUP_ATTEMPTS)
-        self.retry_eeprom_count = {}
+        # Per-port timestamp of the first failed EEPROM read, to bound the SI admin-gate hold.
+        self.retry_eeprom_first_fail = {}
+        # Ports this run gave up on (published UNAVAIL, up on default serdes); a later read upgrades them
+        # to NOTIFIED. Distinguishes them from a UNAVAIL merely retained up across a restart.
+        self.si_gave_up_ports = set()
         # To avoid retry EEPROM read too fast, record the last EEPROM read timestamp in this member
         self.last_retry_eeprom_time = 0
         # A dict to hold SFP error event, for SFP insert/remove event, it is not necessary to cache them
@@ -187,7 +189,6 @@ class SfpStateUpdateTask(threading.Thread):
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
         self.xcvr_table_helper = self.create_xcvr_table_helper(self.namespaces)
-        self.warm_fast_reboot_status = self.initialize_warm_fast_reboot_status()
         self.dom_db_utils = self.create_dom_db_utils(port_obj_dict, self.port_mapping, self.xcvr_table_helper,
                                                      self.task_stopping_event, self.logger)
         self.vdm_db_utils = self.create_vdm_db_utils(port_obj_dict, self.port_mapping, self.xcvr_table_helper,
@@ -201,20 +202,6 @@ class SfpStateUpdateTask(threading.Thread):
 
     def create_vdm_db_utils(self, port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger):
         return VDMDBUtils(port_obj_dict, port_mapping, xcvr_table_helper, task_stopping_event, logger)
-
-    def initialize_warm_fast_reboot_status(self):
-        warm_fast_reboot_status = {}
-        for namespace in self.namespaces:
-            warm_fast_reboot_status[namespace] = bool(common.is_syncd_warm_restore_complete(namespace) or
-                                                      common.is_fast_reboot_enabled(namespace))
-        return warm_fast_reboot_status
-
-    def is_warm_fast_reboot_for_lport(self, logical_port):
-        asic_index = self.port_mapping.get_asic_id_for_logical_port(logical_port)
-        if asic_index is None:
-            return False
-        namespace = common.get_namespace_from_asic_id(asic_index)
-        return self.warm_fast_reboot_status.get(namespace, False)
 
     def _mapping_event_from_change_event(self, status, port_dict):
         """
@@ -406,13 +393,13 @@ class SfpStateUpdateTask(threading.Thread):
 
             rc = self.post_port_info_to_db(logical_port_name, port_mapping, xcvr_table_helper.get_intf_tbl(asic_index), transceiver_dict, stop_event)
             if rc != SFP_EEPROM_NOT_READY:
-                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs
-                # fast/cold. Boot-present ports get no insert event, so on a fast reboot this scan is
-                # their only publisher - suppressing here would strand orchagent's gate. is_boot_scan
-                # scopes the warm-upgrade UNAVAIL guard to this one-shot pass over boot-present ports.
-                media_settings_parser.notify_media_setting(logical_port_name, transceiver_dict, xcvr_table_helper, port_mapping, is_boot_scan=True)
+                # Boot-present ports get no insert event, so this scan is their only publisher.
+                # protect_retained_up keeps a warm-retained up MAC from being bounced.
+                media_settings_parser.notify_media_setting(logical_port_name, transceiver_dict, xcvr_table_helper, port_mapping, protect_retained_up=True)
             else:
                 retry_eeprom_set.add(logical_port_name)
+                # Start the gate-hold clock at the first failed read.
+                self.retry_eeprom_first_fail[logical_port_name] = time.time()
         
         dom_thresholds_cache = {}
         vdm_thresholds_cache = {}
@@ -651,6 +638,7 @@ class SfpStateUpdateTask(threading.Thread):
                                     if rc == SFP_EEPROM_NOT_READY:
                                         # If still failed to read EEPROM, put it to retry set
                                         self.retry_eeprom_set.add(logical_port)
+                                        self.retry_eeprom_first_fail[logical_port] = time.time()
 
                                 if rc != SFP_EEPROM_NOT_READY:
                                     self.post_port_thresholds_to_db(logical_port)
@@ -676,6 +664,11 @@ class SfpStateUpdateTask(threading.Thread):
                                 helper_logger.log_notice("{}: received plug out and update port sfp status table.".format(logical_port))
                                 self.delete_port_data_from_db(logical_port, asic_index,
                                                              delete_intf_tbl=True)
+                                # Module gone: drop retry bookkeeping so a later tick can't republish
+                                # UNAVAIL over the DEFAULT re-arm or keep polling the absent module.
+                                self.retry_eeprom_set.discard(logical_port)
+                                self.retry_eeprom_first_fail.pop(logical_port, None)
+                                self.si_gave_up_ports.discard(logical_port)
                             else:
                                 try:
                                     error_bits = int(value)
@@ -822,6 +815,8 @@ class SfpStateUpdateTask(threading.Thread):
         # The logical port has been removed, no need retry EEPROM reading
         if port_change_event.port_name in self.retry_eeprom_set:
             self.retry_eeprom_set.remove(port_change_event.port_name)
+        self.retry_eeprom_first_fail.pop(port_change_event.port_name, None)
+        self.si_gave_up_ports.discard(port_change_event.port_name)
 
     def on_add_logical_port(self, port_change_event):
         """Called when a logical port is added
@@ -875,10 +870,12 @@ class SfpStateUpdateTask(threading.Thread):
             if rc == SFP_EEPROM_NOT_READY:
                 # Failed to read EEPROM, put it to retry set
                 self.retry_eeprom_set.add(port_change_event.port_name)
+                self.retry_eeprom_first_fail[port_change_event.port_name] = time.time()
             else:
                 self.post_port_thresholds_to_db(port_change_event.port_name)
-                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs fast/cold.
-                media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                # Logical-port (re)add is a replay, not a media change: protect_retained_up avoids bouncing
+                # a MAC retained up across a restart. A fresh port (MAC down) still gets NOTIFIED.
+                media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping, protect_retained_up=True)
         else:
             status = sfp_status_helper.SFP_STATUS_REMOVED if not status else status
         common.update_port_transceiver_status_table_sw(port_change_event.port_name, status_sw_tbl, status, error_description)
@@ -905,20 +902,23 @@ class SfpStateUpdateTask(threading.Thread):
             if rc != SFP_EEPROM_NOT_READY:
                 self.post_port_thresholds_to_db(logical_port)
 
-                # Publish unconditionally; notify_media_setting's APPL_DB guard arbitrates warm vs fast/cold.
-                # A successful read after a give-up UNAVAIL upgrades the port to NOTIFIED (UNAVAIL is soft).
-                media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                # gave_up_this_run lets this upgrade a UNAVAIL we published (port up on default serdes) to
+                # NOTIFIED, while a UNAVAIL merely retained up is not bounced by a late read.
+                media_settings_parser.notify_media_setting(
+                    logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping,
+                    protect_retained_up=True, gave_up_this_run=logical_port in self.si_gave_up_ports)
                 transceiver_dict.clear()
                 retry_success_set.add(logical_port)
-                self.retry_eeprom_count.pop(logical_port, None)
+                self.retry_eeprom_first_fail.pop(logical_port, None)
+                self.si_gave_up_ports.discard(logical_port)
             else:
-                # The read that first put this port in the retry set already counts as one failure, so
-                # the default below starts at 1. Once SI_EEPROM_GIVEUP_ATTEMPTS failures accrue (~60s),
-                # stop holding orchagent's admin gate: publish SI_SETTINGS_UNAVAIL so the port comes up
-                # on default serdes. Keep retrying - a later successful read upgrades it to NOTIFIED.
-                self.retry_eeprom_count[logical_port] = self.retry_eeprom_count.get(logical_port, 1) + 1
-                if self.retry_eeprom_count[logical_port] >= self.SI_EEPROM_GIVEUP_ATTEMPTS:
+                # Give up by elapsed time, measured from first_fail (stamped at the first failed read),
+                # not attempt count. After SI_EEPROM_GIVEUP_HOLD_SECS, publish UNAVAIL (port up on default
+                # serdes) and keep retrying. (setdefault only backstops a missing stamp.)
+                first_fail = self.retry_eeprom_first_fail.setdefault(logical_port, now)
+                if now - first_fail >= self.SI_EEPROM_GIVEUP_HOLD_SECS:
                     media_settings_parser.notify_si_settings_unavailable(logical_port, self.xcvr_table_helper, self.port_mapping)
+                    self.si_gave_up_ports.add(logical_port)
         # Update retry EEPROM set
         self.retry_eeprom_set -= retry_success_set
 
