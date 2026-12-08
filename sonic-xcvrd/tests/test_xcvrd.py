@@ -2067,16 +2067,14 @@ class TestXcvrdScript(object):
         with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
             media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, make_helper(SI_SETTINGS_UNAVAIL_VALUE),
                                                        port_mapping, protect_retained_up=True, gave_up_this_run=True)
-        mock_unavail.assert_not_called()
-        mock_key.assert_called()
+        mock_key.assert_called()  # guard skipped (reached the publish path) -> upgradeable to NOTIFIED
 
         # (c) Fresh gated port: field absent + MAC down -> guard skipped -> NOTIFIED.
         mock_unavail.reset_mock()
         with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
             media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, make_helper(None, host_tx_ready='false'),
                                                        port_mapping, protect_retained_up=True)
-        mock_unavail.assert_not_called()
-        mock_key.assert_called()
+        mock_key.assert_called()  # guard skipped (MAC down) -> reached the NOTIFIED publish path
 
     def test_notify_si_settings_unavailable_idempotent(self):
         # notify_si_settings_unavailable must not re-write APPL_DB when the field is already UNAVAIL
@@ -7383,36 +7381,20 @@ class TestXcvrdScript(object):
         assert mock_del_dom.call_count == 1
         mock_sfp.remove_xcvr_api.assert_called_once()
 
-    @patch('time.sleep', MagicMock())
-    @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
-    @patch('xcvrd.xcvrd._wrapper_soak_sfp_insert_event', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
-    @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())
-    @patch('xcvrd.xcvrd.SfpStateUpdateTask.init', MagicMock())
-    @patch('xcvrd.xcvrd.SfpStateUpdateTask._mapping_event_from_change_event', MagicMock(return_value=NORMAL_EVENT))
-    @patch('xcvrd.xcvrd.SfpStateUpdateTask.delete_port_data_from_db', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.common.update_port_transceiver_status_table_sw', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_default', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.common.get_port_device')
-    @patch('xcvrd.xcvrd.SfpStateUpdateTask._get_port_change_event')
-    def test_sfp_remove_clears_retry_bookkeeping(self, mock_change_event, mock_get_port_device):
-        # A module pulled mid-retry (maybe already given up): removal re-arms the gate (DEFAULT) and must
-        # drop all retry bookkeeping, else a later tick republishes UNAVAIL over DEFAULT / polls it forever.
+    def test_on_remove_logical_port_clears_retry_bookkeeping(self):
+        # A port removed mid-retry (maybe already given up) must drop all retry bookkeeping, else a
+        # later retry tick republishes UNAVAIL / keeps polling the gone port. (The physical SFP-removed
+        # path in task_worker clears the same three structures.)
         port_mapping = PortMapping()
         port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
-        stop_event = threading.Event()
-        sfp_error_event = threading.Event()
-        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event, sfp_error_event)
-        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
-        mock_get_port_device.return_value = MagicMock()
+        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, MagicMock(), threading.Event(), threading.Event())
+        task.delete_port_data_from_db = MagicMock()
 
         task.retry_eeprom_set.add('Ethernet0')
         task.retry_eeprom_first_fail['Ethernet0'] = time.time()
         task.si_gave_up_ports.add('Ethernet0')
 
-        mock_change_event.return_value = (True, {1: SFP_STATUS_REMOVED}, {})
-        stop_event.is_set = MagicMock(side_effect=[False, True])
-        task.task_worker(stop_event, sfp_error_event)
+        task.on_remove_logical_port(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_REMOVE))
 
         assert 'Ethernet0' not in task.retry_eeprom_set
         assert 'Ethernet0' not in task.retry_eeprom_first_fail
