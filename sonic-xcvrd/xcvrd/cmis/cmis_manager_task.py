@@ -6,6 +6,7 @@
 """
 
 try:
+    import queue
     import threading
     import time
     import datetime
@@ -61,6 +62,9 @@ class CmisManagerTask(threading.Thread):
                 entry["index"] = pports[0]
             self.port_dict[lport] = entry
         self.decomm_pending_dict = {}
+        self.physical_presence_events = queue.SimpleQueue()
+        self._hotplug_presence = {}
+        self._remapped_pports = set()
         self.isPortInitDone = False
         self.isPortConfigDone = False
         self.skip_cmis_mgr = skip_cmis_mgr
@@ -107,7 +111,29 @@ class CmisManagerTask(threading.Thread):
         return self.warm_restart_status.get(namespace, False)
 
     def _is_reboot_restore(self, lport):
-        return self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)
+        return (self.port_dict[lport].get('index') not in self._hotplug_presence and
+                (self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)))
+
+    def _handle_physical_presence_events(self):
+        # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.
+        # Only the owning platform event task can establish a new module lifetime.
+        while True:
+            try:
+                pport, status = self.physical_presence_events.get_nowait()
+            except queue.Empty:
+                return
+            if status == sfp_status_helper.SFP_STATUS_REMOVED:
+                self._hotplug_presence[pport] = False
+            elif status == sfp_status_helper.SFP_STATUS_INSERTED and self._hotplug_presence.get(pport) is False:
+                self._hotplug_presence[pport] = True
+                self._remapped_pports.discard(pport)
+                self.decomm_pending_dict.pop(pport, None)
+                for lport, info in self.port_dict.items():
+                    if info.get('index') == pport:
+                        info['replacement_pport'] = pport
+                        if info.get('api') is not None:
+                            # Recheck a managed port even if its inventory SET was coalesced.
+                            self.force_cmis_reinit(lport)
 
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set):
         status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
@@ -151,10 +177,10 @@ class CmisManagerTask(threading.Thread):
 
         if port_change_event.event_type == port_change_event.PORT_SET:
             if lport not in self.port_dict:
-                self.port_dict[lport] = {"asic_id": port_change_event.asic_id,
+                self.port_dict[lport] = {"asic_id": port_change_event.asic_id, "index": owner_pport,
                                          "forced_tx_disabled": False}
-                if self._is_reboot_restore(lport):
-                    # A new logical port is not a datapath preserved across reboot.
+                if owner_pport in self._remapped_pports or self._is_reboot_restore(lport):
+                    # Recreating a logical port is not evidence that the hardware changed.
                     self.port_dict[lport]['discovery_config'] = None
             if pport >= 0:
                 self.port_dict[lport]['index'] = pport
@@ -211,10 +237,10 @@ class CmisManagerTask(threading.Thread):
             if lport in self.port_dict:
                 self.port_dict[lport]['discovery_config'] = None
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
-
-            if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
-                self.clear_decomm_pending(lport)
-                self.port_dict.pop(lport)
+                if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
+                    self._remapped_pports.add(self.port_dict[lport].get('index', owner_pport))
+                    self.clear_decomm_pending(lport)
+                    self.port_dict.pop(lport)
 
     def get_cmis_dp_init_duration_secs(self, api):
         return api.get_datapath_init_duration()/1000
@@ -599,8 +625,6 @@ class CmisManagerTask(threading.Thread):
             if not self.check_module_state(api, ['ModuleReady']):
                 return "module is not ready"
 
-            if port.get('laser_freq') and port['laser_freq'] != api.get_laser_config_freq():
-                return "configured laser frequency does not match"
             if port.get('tx_power') and port['tx_power'] != api.get_tx_config_power():
                 return "configured TX power does not match"
             if not restoring and optics_si_parser.optics_si_present():
@@ -1036,7 +1060,8 @@ class CmisManagerTask(threading.Thread):
         speed = port_info.get('speed')
         subport = port_info.get('subport')
         appl = port_info.get('appl', 0)
-        is_fast_reboot = self.is_fast_reboot_enabled_for_lport(lport)
+        is_fast_reboot = (port_info.get('index') not in self._hotplug_presence and
+                          self.is_fast_reboot_enabled_for_lport(lport))
 
         self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
         if self.port_dict[lport]['appl'] is None:
@@ -1189,8 +1214,8 @@ class CmisManagerTask(threading.Thread):
             # If user requested frequency is NOT the same as configured on the module
             # force datapath re-initialization
             if 0 != freq and freq != api.get_laser_config_freq():
-                if self.validate_frequency_and_grid(api, lport, freq) == True:
-                    reason = "configured laser frequency does not match"
+                if self.validate_frequency_and_grid(api, lport, freq):
+                    reason = reason or "configured laser frequency does not match"
                 else:
                     # clear setting of invalid frequency config
                     self.port_dict[lport]['laser_freq'] = 0
@@ -1502,10 +1527,19 @@ class CmisManagerTask(threading.Thread):
 
         # double-check the HW presence before moving forward
         sfp = self.port_obj_dict[pport]
-        if not sfp.get_presence():
+        present = sfp.get_presence()
+        if not present or self._hotplug_presence.get(pport) is False:
             self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
+        if info.pop('replacement_pport', None) == pport:
+            info['forced_tx_disabled'] = False
+            # A request discarded as unsupported by the old module may now be valid.
+            info.pop('laser_freq', None)
+            if present is True:
+                info.pop('discovery_config', None)
+            else:
+                info['discovery_config'] = None
 
         try:
             # Skip if XcvrApi is not supported
@@ -1562,6 +1596,7 @@ class CmisManagerTask(threading.Thread):
         while not self.task_stopping_event.is_set():
             # Handle port change event from main thread
             port_change_observer.handle_port_update_event()
+            self._handle_physical_presence_events()
 
             # Cache gearbox line lanes dictionary once per iteration over all ports
             self._gearbox_lanes_dict = self.xcvr_table_helper.get_gearbox_line_lanes_dict()
