@@ -671,6 +671,11 @@ class TestCpoStateUpdateTask:
             True, [('speed', '400000'), ('lanes', '1,2,3,4')])
         monkeypatch.setattr(task.xcvr_table_helper, 'get_gearbox_line_lanes_dict', MagicMock(return_value={}))
         monkeypatch.setattr(task.xcvr_table_helper, 'is_si_settings_update_required', MagicMock(return_value=True))
+        # The retained-up guard in notify_media_setting reads these directly off the real
+        # CpoXcvrTableHelper; stub them (field absent, MAC not up) so the guard is skipped
+        # and NOTIFIED is published.
+        monkeypatch.setattr(task.xcvr_table_helper, 'get_si_settings_notification', MagicMock(return_value=None))
+        monkeypatch.setattr(task.xcvr_table_helper, 'get_state_db_port_table_val_by_key', MagicMock(return_value=None))
         settings = {'GLOBAL_MEDIA_SETTINGS': {'1-1': {
             'FAKE_MANUFACTURER-FAKE_MODEL': {
                 'main': {'lane0': '0x11', 'lane1': '0x12', 'lane2': '0x13', 'lane3': '0x14'},
