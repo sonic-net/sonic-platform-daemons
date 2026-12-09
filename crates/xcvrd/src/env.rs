@@ -84,7 +84,9 @@ fn load_json_file_checked(
     platform_and_hwsku_dirs: Option<(String, String)>,
 ) -> Result<Option<serde_json::Value>> {
     let Some((platform_path, hwsku_path)) = platform_and_hwsku_dirs else {
-        return Ok(None);
+        return Err(XcvrdError::Other(format!(
+            "failed to resolve platform/HWSKU directories while checking {filename} for CPO detection"
+        )));
     };
     let hwsku_file = std::path::Path::new(&hwsku_path).join(filename);
     let platform_file = std::path::Path::new(&platform_path).join(filename);
@@ -451,7 +453,10 @@ mod tests {
             load_json_file_checked("cpo.json", dirs.clone()).unwrap(),
             None
         );
-        assert_eq!(load_json_file_checked("cpo.json", None).unwrap(), None);
+
+        // Missing platform/HWSKU directory lookup -> Err (fail closed so setup retries)
+        let err = load_json_file_checked("cpo.json", None).unwrap_err();
+        assert!(err.to_string().contains("platform/HWSKU directories"));
 
         // Confirmed CPO presence -> Ok(Some(value))
         let cpo_path = hwsku.join("cpo.json");

@@ -235,8 +235,9 @@ impl SffApi for BridgeSffApi {
         }
         // Mirror Python Sff8636Api.get_lpmode_support(): return false when 00h:129
         // cannot be read, and false for Power Class 1 modules (which do not support
-        // low-power mode).
-        matches!(self.get_power_class(), Some(c) if c != 1)
+        // low-power mode). Codes that Python decodes as "Unknown" count as supported.
+        self.read_byte(SFF_POWER_CLASS_OFFSET)
+            .is_some_and(|b| b & 0xE3 != 0)
     }
 
     fn set_lpmode(&self, lpmode: bool) -> bool {
@@ -1447,9 +1448,16 @@ mod tests {
         assert_eq!(bridge_with_ext_id(0x0C).get_power_class(), Some(1)); // class 1 + Tx/Rx CDR
         assert_eq!(bridge_with_ext_id(0xC4).get_power_class(), Some(4)); // class 4 + Rx CDR
         assert_eq!(bridge_with_ext_id(0x2C).get_power_class(), Some(8)); // class 8 + Tx/Rx CDR
-                                                                         // Reserved/unlisted combinations return None (matches Python "Unknown").
+
+        // Reserved/unlisted combinations return None (matches Python "Unknown"),
+        // while get_lpmode_support() mirrors Python ("Unknown" does not contain "Power Class 1" -> true).
         assert_eq!(bridge_with_ext_id(0xE0).get_power_class(), None);
+        assert!(bridge_with_ext_id(0xE0).get_lpmode_support());
         assert_eq!(bridge_with_ext_id(0x01).get_power_class(), None);
+        assert!(bridge_with_ext_id(0x01).get_lpmode_support());
+        // Power Class 1 (bits 7:5 and 1:0 all zero, regardless of bits 4:2) -> false.
+        assert!(!bridge_with_ext_id(0x00).get_lpmode_support());
+        assert!(!bridge_with_ext_id(0x0C).get_lpmode_support());
         // Unreadable 00h:129 mirrors Python `None` from get_power_class() and `False` from get_lpmode_support().
         let unreadable = BridgeSffApi::new(Box::new(MockSfp::present()));
         assert_eq!(unreadable.get_power_class(), None);
