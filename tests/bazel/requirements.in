@@ -5,4 +5,4 @@ pytest-cov==6.2.1
 
 # Match the original PMON platform-common storage runtime for installed stormond.
 blkinfo==0.2.0
-PyYAML==6.0.2
+PyYAML==6.0.4
