@@ -233,14 +233,7 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
             return False
 
         pport_list = self.port_mapping.get_logical_to_physical(logical_port_name)
-        logical_ports = []
-        if pport_list:
-            for pport in pport_list:
-                pport_lports = self.port_mapping.get_physical_to_logical(pport)
-                if pport_lports:
-                    for lport in pport_lports:
-                        if lport not in logical_ports:
-                            logical_ports.append(lport)
+        logical_ports = self.port_mapping.get_physical_to_logical(pport_list[0]) if pport_list else None
         if not logical_ports:
             logical_ports = [logical_port_name]
 
