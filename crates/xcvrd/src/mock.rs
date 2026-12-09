@@ -334,12 +334,17 @@ impl MockSfp {
 impl SfpHandle for MockSfp {
     fn get_presence(&self) -> Result<bool> {
         self.presence_calls.fetch_add(1, Ordering::SeqCst);
-        if self
-            .presence_misses
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Ok(false);
+        let mut misses = self.presence_misses.load(Ordering::SeqCst);
+        while let Some(next) = misses.checked_sub(1) {
+            match self.presence_misses.compare_exchange_weak(
+                misses,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(false),
+                Err(actual) => misses = actual,
+            }
         }
         Ok(self.presence)
     }
