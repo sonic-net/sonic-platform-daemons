@@ -1738,7 +1738,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swss-common"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-swss-common.git?rev=db99fe5ebe000229c37033e8fde3096a9ecad3c4#db99fe5ebe000229c37033e8fde3096a9ecad3c4"
+source = "git+https://github.com/sonic-net/sonic-swss-common.git?rev=0c67cf470dc42ba95d8927c2984280e6997d28c6#0c67cf470dc42ba95d8927c2984280e6997d28c6"
 dependencies = [
  "bindgen",
  "getset",
