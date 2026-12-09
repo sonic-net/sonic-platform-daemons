@@ -4190,6 +4190,8 @@ class TestXcvrdScript(object):
         api.get_config_datapath_hostlane_status.return_value = {
             'ConfigStatusLane{}'.format(i): 'ConfigUndefined' for i in range(5, 9)}
         api.get_dpinit_pending.return_value = {'DPInitPending{}'.format(i): False for i in range(5, 9)}
+        api.get_rx_output_status.return_value = {'RxOutputStatus{}'.format(i): True for i in range(5, 9)}
+        api.get_tx_output_status.return_value = {'TxOutputStatus{}'.format(i): True for i in range(5, 9)}
         fields = {}
         for field, offset in (('Staged Control Set ApSel_0_5', 2197), ('ActiveAppSelLane5', 2386)):
             fields[field] = MagicMock()
@@ -4198,6 +4200,9 @@ class TestXcvrdScript(object):
         api.xcvr_eeprom.mem_map.get_field.side_effect = fields.__getitem__
         api.xcvr_eeprom.read_raw.side_effect = lambda offset, count, return_raw: controls[offset]
         task = self._ap_conf_task(api)
+        task.is_warm_restart_for_lport = MagicMock(return_value=False)
+        task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=False)
+        task.log_notice = MagicMock()
         port = task.port_dict['Ethernet0']
         port.update(admin_status='up', host_tx_ready='true', host_lanes_mask=0xf0, media_lanes_mask=0xf0,
                     subport=2, lanes='5,6,7,8')
@@ -4260,6 +4265,8 @@ class TestXcvrdScript(object):
         task, _, controls = default_datapath
         controls[offset] = value
         assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        log, = task.log_notice.call_args_list
+        assert 'controls do not match' in log.args[0]
 
     @pytest.mark.parametrize("settings", [{'OutputEqPreCursorTargetRx': {'lane1': 1}},
                                           {'ModulePrecoding': {'TP1': True}}, None])
@@ -4270,6 +4277,111 @@ class TestXcvrdScript(object):
              patch(parser + 'get_module_vendor_key', return_value=('model', 'vendor')), \
              patch(parser + 'get_optics_si_settings_value', return_value=settings):
             assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        log, = task.log_notice.call_args_list
+        assert ('settings unavailable' if settings is None else 'SI or precoding is configured') in log.args[0]
+
+    def test_CmisManagerTask_default_datapath_no_matching_si(self, default_datapath):
+        task, api, _ = default_datapath
+        port = task.port_dict['Ethernet0']
+        port['sfp'].get_xcvr_api.return_value = api
+        api.get_manufacturer.return_value, api.get_model.return_value = 'VENDOR', 'PART'
+        profiles = {'GLOBAL_MEDIA_SETTINGS': {'0-31': {'200G_SPEED': {
+            'OTHER-PART': {'ModulePrecoding': {'TP1': True}}}}}}
+        parser = 'xcvrd.xcvrd_utilities.optics_si_parser.'
+        with patch(parser + 'optics_si_present', return_value=True), patch(parser + 'g_optics_si_dict', profiles):
+            assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        api.get_model.assert_called()
+
+    @pytest.mark.parametrize("warm", [True, False], ids=['warm', 'fast'])
+    def test_CmisManagerTask_default_datapath_restore_defers_only_si(self, default_datapath, warm):
+        task, api, controls = default_datapath
+        task.is_warm_restart_for_lport.return_value = warm
+        task.is_fast_reboot_enabled_for_lport.return_value = not warm
+        api.get_rx_output_status.return_value['RxOutputStatus5'] = False  # Peer signal not yet valid
+        settings = {'OutputEqPreCursorTargetRx': {'lane1': 1}, 'ModulePrecoding': {'TP1': True}}
+        parser = 'xcvrd.xcvrd_utilities.optics_si_parser.'
+        with patch(parser + 'optics_si_present', return_value=True), \
+             patch(parser + 'get_module_vendor_key', return_value=('model', 'vendor')), \
+             patch(parser + 'get_optics_si_settings_value', return_value=settings):
+            assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+            controls[2386] = b'\x10' * 4
+            assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        api.set_module_precoding.assert_not_called()
+        api.stage_custom_si_settings.assert_not_called()
+
+    def test_CmisManagerTask_default_datapath_restore_requires_output_readback(self, default_datapath):
+        task, api, _ = default_datapath
+        task.is_warm_restart_for_lport.return_value = True
+        api.get_tx_output_status.return_value = {}
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        task.log_notice.assert_called_with('Ethernet0: force Datapath reinit: TxOutputStatus5 readback unavailable or malformed')
+
+    @pytest.mark.parametrize("event", ['removal', 'new-port'])
+    def test_CmisManagerTask_default_datapath_not_restored_after_port_change(self, default_datapath, event):
+        task, api, _ = default_datapath
+        task.is_fast_reboot_enabled_for_lport.return_value = True
+        if event == 'removal':
+            assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+            task.on_port_update_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_DEL, {},
+                                                      'STATE_DB', 'TRANSCEIVER_INFO'))
+        else:
+            original = task.port_dict.pop('Ethernet0')
+            task.on_port_update_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_SET, {'speed': '800000'}))
+            task.port_dict['Ethernet0'].update(original)
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        task.log_notice.assert_called_with('Ethernet0: force Datapath reinit: not initial discovery of the same datapath')
+
+    @pytest.mark.parametrize("prior", ['initial', 'adopted', 'host-owned'])
+    @patch('xcvrd.xcvrd_utilities.common.get_cmis_application_desired', return_value=1)
+    def test_CmisManagerTask_default_datapath_fast_skip_then_ready(self, desired, default_datapath, prior):
+        task, api, _ = default_datapath
+        port = task.port_dict['Ethernet0']
+        task.is_decommission_required = MagicMock(return_value=False)
+        if prior == 'adopted':
+            assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        elif prior == 'host-owned':
+            task.force_cmis_reinit('Ethernet0', 1)
+        task.is_fast_reboot_enabled_for_lport.return_value = True
+        for ready in ('false', 'true'):
+            task.on_port_update_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_SET, {'host_tx_ready': ready}))
+            assert task.handle_cmis_inserted_state('Ethernet0') == (ready == 'true')
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') == (prior == 'host-owned')
+        assert port['cmis_retries'] == 0
+        api.set_datapath_deinit.assert_not_called()
+        api.tx_disable_channel.assert_not_called()
+
+    @pytest.mark.parametrize("side, values, field", [
+        ('Rx', {'RxOutputStatus5': True, 'RxOutputStatus6': False}, 'RxOutputStatus6'),
+        ('Tx', {'TxOutputStatus3': 'true', 'TxOutputStatus4': True}, 'TxOutputStatus3'),
+        ('Tx', {'TxOutputStatus3': True}, 'TxOutputStatus4'),
+        ('Rx', None, 'RxOutputStatus5'),
+        ('Tx', NotImplementedError('output status unsupported'), 'output status unsupported'),
+    ])
+    def test_CmisManagerTask_default_datapath_output_not_verified(self, default_datapath, side, values, field):
+        task, api, _ = default_datapath
+        task.port_dict['Ethernet0']['media_lanes_mask'] = 0x0c
+        api.get_tx_output_status.return_value = {'TxOutputStatus3': True, 'TxOutputStatus4': True}
+        reader = api.get_rx_output_status if side == 'Rx' else api.get_tx_output_status
+        if isinstance(values, Exception):
+            reader.side_effect = values
+        else:
+            reader.return_value = values
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        log, = task.log_notice.call_args_list
+        assert field in log.args[0]
+
+    def test_CmisManagerTask_default_datapath_output_only_at_cold_discovery(self, default_datapath):
+        task, api, _ = default_datapath
+        task.port_dict['Ethernet0']['media_lanes_mask'] = 0x0c
+        api.get_tx_output_status.return_value = {'TxOutputStatus3': True, 'TxOutputStatus4': True}
+        assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        api.get_rx_output_status.return_value['RxOutputStatus5'] = False
+        assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        api.get_rx_output_status.assert_called_once()
+        api.get_tx_output_status.assert_called_once()
+        api.get_dpinit_pending.return_value['DPInitPending5'] = True
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        task.log_notice.assert_called_with('Ethernet0: force Datapath reinit: DPInitPending is set or unavailable')
 
     def test_CmisManagerTask_default_datapath_frequency(self, default_datapath):
         task, api, _ = default_datapath

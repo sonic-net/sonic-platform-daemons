@@ -106,6 +106,9 @@ class CmisManagerTask(threading.Thread):
         namespace = common.get_namespace_from_asic_id(asic_id) if asic_id >= 0 else ''
         return self.warm_restart_status.get(namespace, False)
 
+    def _is_reboot_restore(self, lport):
+        return self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)
+
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set):
         status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
         if status_table is None:
@@ -150,6 +153,9 @@ class CmisManagerTask(threading.Thread):
             if lport not in self.port_dict:
                 self.port_dict[lport] = {"asic_id": port_change_event.asic_id,
                                          "forced_tx_disabled": False}
+                if self._is_reboot_restore(lport):
+                    # A new logical port is not a datapath preserved across reboot.
+                    self.port_dict[lport]['discovery_config'] = None
             if pport >= 0:
                 self.port_dict[lport]['index'] = pport
             if 'speed' in port_change_event.port_dict and port_change_event.port_dict['speed'] != 'N/A':
@@ -203,6 +209,7 @@ class CmisManagerTask(threading.Thread):
             # set SW_CMIS_STATE to REMOVED. Additionally, for DEL EVENTS from CONFIG_DB due to DPB,
             # remove the lport from port_dict.
             if lport in self.port_dict:
+                self.port_dict[lport]['discovery_config'] = None
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
 
             if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
@@ -576,37 +583,45 @@ class CmisManagerTask(threading.Thread):
             return first_status
         return None
 
-    def _can_adopt_default_datapath(self, lport):
-        """Verify the module's reset configuration without issuing an Apply command."""
+    def _default_datapath_rejection(self, lport, restoring):
+        """Return why the verified default cannot be kept, or None if it can."""
         port = self.port_dict[lport]
         api = port['api']
         mask = port['host_lanes_mask']
-        if port.get('admin_status') != 'up' or port.get('host_tx_ready') != 'true' or self.is_decomm_pending(lport):
-            return False
+        if port.get('admin_status') != 'up' or port.get('host_tx_ready') != 'true':
+            return "port admin or host TX is not ready"
+        if self.is_decomm_pending(lport):
+            return "decommission is pending"
         try:
             major, minor = api.get_cmis_rev().split('.')
-            if major != '5' or not minor.isdecimal() or not self.check_module_state(api, ['ModuleReady']):
-                return False
+            if major != '5' or not minor.isdecimal():
+                return "unsupported CMIS revision"
+            if not self.check_module_state(api, ['ModuleReady']):
+                return "module is not ready"
 
             if port.get('laser_freq') and port['laser_freq'] != api.get_laser_config_freq():
-                return False
+                return "configured laser frequency does not match"
             if port.get('tx_power') and port['tx_power'] != api.get_tx_config_power():
-                return False
-            if optics_si_parser.optics_si_present():
+                return "configured TX power does not match"
+            if not restoring and optics_si_parser.optics_si_present():
                 lane_speed = port['speed'] // 1000 // port['host_lane_count']
                 vendor = optics_si_parser.get_module_vendor_key(port['pport'], port['sfp'])
-                if not vendor or optics_si_parser.get_optics_si_settings_value(
-                        port['pport'], lane_speed, *vendor) != {}:
-                    return False
+                if not vendor or not all(vendor):
+                    return "module identity unavailable for optics SI lookup"
+                settings = optics_si_parser.get_optics_si_settings_value(port['pport'], lane_speed, *vendor)
+                if not isinstance(settings, dict):
+                    return "module optics SI settings unavailable"
+                if settings:
+                    return "module optics SI or precoding is configured"
 
             first = (mask & -mask).bit_length() - 1
             count = port['host_lane_count']
             if mask != ((1 << count) - 1) << first:
-                return False
+                return "host lanes do not form the desired datapath"
             pending = api.get_dpinit_pending()
             if not isinstance(pending, dict) or any(pending.get('DPInitPending{}'.format(i + 1)) is not False
                                                     for i in range(first, first + count)):
-                return False
+                return "DPInitPending is set or unavailable"
 
             # AppSel alone omits DataPathID and ExplicitControl. Compare the full
             # DPConfigLane bytes in staged set 0 and the active set (CMIS 5.2).
@@ -616,11 +631,27 @@ class CmisManagerTask(threading.Thread):
                           '{}{}'.format(xcvr_fields.ACTIVE_APSEL_HOSTLANE, first + 1)):
                 offset = eeprom.mem_map.get_field(field).get_offset()
                 if eeprom.read_raw(offset, count, return_raw=True) != expected:
-                    return False
-            return True
+                    return "{} controls do not match the desired datapath".format(field)
+
+            # Use signal validity as positive evidence only on first cold discovery.
+            # Peer loss or squelch must not tear down an adopted or preserved datapath.
+            if 'discovery_config' not in port:
+                for side, lanes, read in (('Rx', mask, api.get_rx_output_status),
+                                          ('Tx', port['media_lanes_mask'], api.get_tx_output_status)):
+                    if not 0 < lanes < (1 << self.CMIS_MAX_HOST_LANES):
+                        return "invalid {} output lane mask".format(side)
+                    outputs = read()
+                    for lane in range(self.CMIS_MAX_HOST_LANES):
+                        if lanes & (1 << lane):
+                            key = '{}OutputStatus{}'.format(side, lane + 1)
+                            value = outputs.get(key) if isinstance(outputs, dict) else None
+                            if not isinstance(value, bool):
+                                return "{} readback unavailable or malformed".format(key)
+                            if not value and not restoring:
+                                return "{} muted or invalid at cold discovery".format(key)
+            return None
         except (AttributeError, KeyError, NotImplementedError, OSError, TypeError, ValueError) as e:
-            self.log_notice("{}: unable to verify default CMIS datapath: {}".format(lport, e))
-            return False
+            return "unable to verify default CMIS datapath: {}".format(str(e) or type(e).__name__)
 
     @staticmethod
     def _api_supports_module_precoding(api):
@@ -1070,10 +1101,10 @@ class CmisManagerTask(threading.Thread):
 
         if self.port_dict[lport]['host_tx_ready'] != 'true' or \
                 self.port_dict[lport]['admin_status'] != 'up':
-            port_info['discovery_config'] = None
             if is_fast_reboot and self.check_datapath_state(api, host_lanes_mask, ['DataPathActivated']):
                 self.log_notice("{} Skip datapath re-init in fast-reboot".format(lport))
             else:
+                port_info['discovery_config'] = None
                 self.log_notice("{} DEINIT datapath".format(lport))
                 api.set_datapath_deinit(host_lanes_mask)
                 self.log_notice("{} Forcing Tx laser OFF".format(lport))
@@ -1142,9 +1173,15 @@ class CmisManagerTask(threading.Thread):
         config = (port_info.get('pport'), port_info.get('lanes'), port_info.get('speed'),
                   port_info.get('subport'), appl, host_lanes_mask, port_info.get('media_lanes_mask'))
         status = self.get_active_config_status(api, appl, host_lanes_mask)
-        adopted = (status == 'ConfigUndefined' and retries == 0 and
-                   port_info.get('discovery_config', config) == config and self._can_adopt_default_datapath(lport))
-        need_update = status != 'ConfigSuccess' and not adopted
+        restoring = self._is_reboot_restore(lport)
+        reason = None
+        if status == 'ConfigUndefined':
+            if retries or port_info.get('discovery_config', config) != config:
+                reason = "not initial discovery of the same datapath"
+            else:
+                reason = self._default_datapath_rejection(lport, restoring)
+        elif status != 'ConfigSuccess':
+            reason = status or "selected lanes do not confirm the desired active application and configuration status"
 
         # For ZR module, Datapath needs to be re-initialized on new channel selection
         if api.is_coherent_module():
@@ -1153,21 +1190,20 @@ class CmisManagerTask(threading.Thread):
             # force datapath re-initialization
             if 0 != freq and freq != api.get_laser_config_freq():
                 if self.validate_frequency_and_grid(api, lport, freq) == True:
-                    need_update = True
+                    reason = "configured laser frequency does not match"
                 else:
                     # clear setting of invalid frequency config
                     self.port_dict[lport]['laser_freq'] = 0
 
         # Module precoding is applied at AP_CONF whenever the datapath is initialized. If the application
         # is already active (e.g. first rollout or a JSON change), re-initialize when the module value differs.
-        # Only this check is skipped during warm/fast reboot.
-        if not need_update and \
-                not (self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)) and \
-                self.is_module_precoding_update_required(lport):
-            need_update = True
+        # Do not initiate reconfiguration solely for precoding during reboot restore.
+        if reason is None and not restoring and self.is_module_precoding_update_required(lport):
+            reason = "module precoding update required"
 
-        port_info['discovery_config'] = config if adopted and not need_update else None
-        if not need_update:
+        adopted = status == 'ConfigUndefined' and reason is None
+        port_info['discovery_config'] = config if adopted else None
+        if reason is None:
             # No application updates
             # As part of xcvrd restart, the TRANSCEIVER_INFO table is deleted and
             # created with default value of 'N/A' for all the active apsel fields.
@@ -1181,7 +1217,7 @@ class CmisManagerTask(threading.Thread):
             self.log_notice("{}: no CMIS application update required...READY".format(lport))
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
             return False
-        self.log_notice("{}: force Datapath reinit".format(lport))
+        self.log_notice("{}: force Datapath reinit: {}".format(lport, reason))
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
         return True
 
@@ -1467,6 +1503,7 @@ class CmisManagerTask(threading.Thread):
         # double-check the HW presence before moving forward
         sfp = self.port_obj_dict[pport]
         if not sfp.get_presence():
+            self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
 
