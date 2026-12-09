@@ -3155,15 +3155,26 @@ class TestTemperatureUpdaterBmcMirror(object):
             updater._bmc_table_set('Thermal {}'.format(i), 'fvs')
         updater.chassis.get_bmc_if_link_status.assert_not_called()
 
-    def test_bmc_link_gate_ignores_unsupported_and_errors(self):
+    def test_bmc_mirroring_disabled_without_retry_when_unsupported(self):
+        for msg in thermalctld.BMC_MIRROR_UNSUPPORTED_MSGS:
+            updater = self._make_switch_host_updater()
+            updater.bmc_temperature_table = None
+            updater.chassis.get_bmc_if_link_status = mock.MagicMock(return_value=(False, msg))
+            with mock.patch.object(thermalctld.device_info, 'get_bmc_address', return_value='10.0.0.1'), \
+                 mock.patch.object(thermalctld.daemon_base, 'db_connect_remote') as mock_remote:
+                updater._bmc_table_set('Thermal 1', 'fvs')
+                updater._bmc_table_set('Thermal 2', 'fvs')
+            mock_remote.assert_not_called()
+            assert updater._bmc_addr is None
+            assert updater.chassis.get_bmc_if_link_status.call_count == 1
+
+    def test_bmc_link_status_defaults_to_up_on_missing_or_error(self):
         updater = self._make_switch_host_updater()
-        updater.chassis.get_bmc_if_link_status = mock.MagicMock(
-            return_value=(False, thermalctld.BMC_NOT_SUPPORTED_MSG))
-        assert updater._bmc_link_down_reason() is None
         updater.chassis.get_bmc_if_link_status = mock.MagicMock(side_effect=Exception('x'))
-        assert updater._bmc_link_down_reason() is None
-        updater.chassis.get_bmc_if_link_status = mock.MagicMock(return_value=(True, ''))
-        assert updater._bmc_link_down_reason() is None
+        assert updater._bmc_link_status() == (True, '')
+        del updater.chassis.get_bmc_if_link_status
+        updater.chassis = object()
+        assert updater._bmc_link_status() == (True, '')
 
     def test_bmc_table_del_clears_handle_on_error(self):
         updater = self._make_switch_host_updater()

@@ -94,8 +94,12 @@ STATE_DB_ID = 6
 # Minimum seconds between BMC reconnect attempts after a failure
 BMC_RECONNECT_BACKOFF_SECS = 30
 
-# Message returned by ChassisBase.get_bmc_if_link_status() when BMC is unsupported
-BMC_NOT_SUPPORTED_MSG = 'Platform does not support BMC'
+# Messages from ChassisBase.get_bmc_if_link_status() meaning BMC mirroring is
+# not possible on this platform/config; mirroring is disabled with no retries
+BMC_MIRROR_UNSUPPORTED_MSGS = (
+    'Platform does not support BMC',
+    'BMC interface not configured in bmc.json',
+)
 
 ERR_UNKNOWN = 1
 CHASSIS_GET_ERROR = 2
@@ -1152,23 +1156,22 @@ class TemperatureUpdater(logger.Logger):
         if device_info.is_switch_host():
             self._init_bmc_temperature_table()
 
-    def _bmc_link_down_reason(self):
-        """Return a reason string if the BMC link is known to be down, else None.
+    def _bmc_link_status(self):
+        """Return (link_up, message) from the chassis BMC link check.
 
         The check may ping and block for a few seconds, so it must only be
         called from the reconnect path, which is rate limited by the backoff.
-        Platforms without chassis.get_bmc_if_link_status() are not gated.
+        Platforms without chassis.get_bmc_if_link_status(), or where it
+        raises, are treated as link up (not gated).
         """
         get_status = getattr(self.chassis, 'get_bmc_if_link_status', None)
         if get_status is None:
-            return None
+            return True, ''
         try:
             link_up, msg = get_status()
         except Exception:
-            return None
-        if link_up or msg == BMC_NOT_SUPPORTED_MSG:
-            return None
-        return msg or 'BMC link is down'
+            return True, ''
+        return link_up, msg
 
     def _init_bmc_temperature_table(self):
         """Open a swsscommon.Table backed by the BMC's STATE_DB."""
@@ -1176,10 +1179,15 @@ class TemperatureUpdater(logger.Logger):
             bmc_addr = device_info.get_bmc_address()
             if not bmc_addr:
                 return
+            link_up, link_msg = self._bmc_link_status()
+            if not link_up and link_msg in BMC_MIRROR_UNSUPPORTED_MSGS:
+                # Mirroring cannot work here; disable it and never retry.
+                self._bmc_addr = None
+                self.log_info('BMC TEMPERATURE_INFO mirroring disabled: {}'.format(link_msg))
+                return
             self._bmc_addr = bmc_addr
-            down_reason = self._bmc_link_down_reason()
-            if down_reason:
-                raise ConnectionError(down_reason)
+            if not link_up:
+                raise ConnectionError(link_msg or 'BMC link is down')
             remote_state_db = daemon_base.db_connect_remote(STATE_DB_ID, bmc_addr)
             self.bmc_temperature_table = swsscommon.Table(
                 remote_state_db, TemperatureUpdater.TEMPER_INFO_TABLE_NAME)
