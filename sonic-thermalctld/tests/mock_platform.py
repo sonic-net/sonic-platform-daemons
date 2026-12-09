@@ -395,6 +395,7 @@ class MockChassis(chassis_base.ChassisBase):
         self._status = True
         self._position_in_parent = 1
         self._replaceable = False
+        self._bmc_if_link_status = (True, '')
 
         self._is_chassis_system = False
         self._is_dpu = False
@@ -472,6 +473,9 @@ class MockChassis(chassis_base.ChassisBase):
 
     def get_liquid_cooling(self):
         return self._liquid_cooling
+
+    def get_bmc_if_link_status(self):
+        return self._bmc_if_link_status
 
     def is_modular_chassis(self):
         return self._is_chassis_system
