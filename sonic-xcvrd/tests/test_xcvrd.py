@@ -5574,6 +5574,27 @@ class TestXcvrdScript(object):
             lport='INVALID_PORT'
         assert task.is_port_in_cmis_initialization_process(lport) == expected_result
 
+    @pytest.mark.parametrize("skip_cmis_manager, query_lport, cmis_states, expected_result", [
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_DP_INIT, 'Ethernet3': CMIS_STATE_READY}, True),
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_UNKNOWN}, True),
+        (False, 'Ethernet2', {'Ethernet0': CMIS_STATE_DP_TXON, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_READY}, True),
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_FAILED, 'Ethernet3': CMIS_STATE_REMOVED}, False),
+        (True, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_DP_INIT, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_READY}, False),
+    ])
+    @patch('xcvrd.xcvrd_utilities.common.get_cmis_state_from_state_db')
+    def test_DomInfoUpdateTask_is_port_in_cmis_initialization_process_breakout(
+        self, mock_get_cmis_state_from_state_db, skip_cmis_manager, query_lport, cmis_states, expected_result
+    ):
+        port_mapping = PortMapping()
+        mock_sfp_obj_dict = MagicMock()
+        stop_event = threading.Event()
+        task = DomInfoUpdateTask(DEFAULT_NAMESPACE, port_mapping, mock_sfp_obj_dict, stop_event, skip_cmis_manager)
+        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+        for lport in ['Ethernet0', 'Ethernet1', 'Ethernet2', 'Ethernet3']:
+            task.on_port_config_change(PortChangeEvent(lport, 1, 0, PortChangeEvent.PORT_ADD))
+        mock_get_cmis_state_from_state_db.side_effect = lambda lport, tbl: cmis_states[lport]
+        assert task.is_port_in_cmis_initialization_process(query_lport) == expected_result
+
     def test_beautify_dom_info_dict(self):
         dom_info_dict = {
             'temperature': '0C',
