@@ -81,7 +81,7 @@ setup(
         'enum34; python_version < "3.4"',
         'sonic-py-common',
         'grpcio>={}'.format(GRPC_VERSION),
-        'protobuf>={},<6'.format(PROTOBUF_VERSION),
+        'protobuf>={},<8'.format(PROTOBUF_VERSION),
     ],
     setup_requires=[
         'wheel',
