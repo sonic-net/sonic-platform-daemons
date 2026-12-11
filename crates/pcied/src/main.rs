@@ -459,7 +459,7 @@ mod tests {
 
     struct FakePlatform {
         stats: Vec<PcieAerStat>,
-        calls: usize,
+        calls: std::sync::atomic::AtomicUsize,
         devices: Vec<PcieDevice>,
         fail: bool,
         unsupported: bool,
@@ -469,7 +469,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 stats: vec![],
-                calls: 0,
+                calls: std::sync::atomic::AtomicUsize::new(0),
                 devices: vec![],
                 fail: false,
                 unsupported: false,
@@ -478,7 +478,7 @@ mod tests {
     }
 
     impl PlatformApi for FakePlatform {
-        fn get_pcie_devices(&mut self) -> Result<Vec<PcieDevice>, PlatformError> {
+        fn get_pcie_devices(&self) -> Result<Vec<PcieDevice>, PlatformError> {
             if self.unsupported {
                 return Err(PlatformError::NotSupported(
                     "PCIe utility unavailable".into(),
@@ -491,12 +491,12 @@ mod tests {
         }
 
         fn get_pcie_aer_stats(
-            &mut self,
+            &self,
             _bus: i64,
             _dev: i64,
             _func: i64,
         ) -> Result<Vec<PcieAerStat>, PlatformError> {
-            self.calls += 1;
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.stats.clone())
         }
     }
@@ -575,7 +575,7 @@ mod tests {
             Path::new("/nonexistent"),
             &t,
         );
-        assert_eq!(p.calls, 0);
+        assert_eq!(p.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The three severities collapse into one row, keyed `severity|field`,
@@ -811,7 +811,11 @@ mod tests {
             db.status.writes().is_empty(),
             "no verdict on a check that did not finish"
         );
-        assert_eq!(p.calls, 0, "and no device was looked at");
+        assert_eq!(
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and no device was looked at"
+        );
     }
 
     /// A pass with nothing missing does not look in the detach table, as
@@ -1006,7 +1010,7 @@ mod tests {
     }
 
     impl PlatformApi for Shaped {
-        fn get_pcie_devices(&mut self) -> Result<Vec<PcieDevice>, PlatformError> {
+        fn get_pcie_devices(&self) -> Result<Vec<PcieDevice>, PlatformError> {
             Ok(self.devices.clone())
         }
     }

@@ -1009,32 +1009,32 @@ mod tests {
             minimums: Vec<i64>,
             overrides: Vec<Option<String>>,
             expected: Vec<String>,
-            cycle: usize,
-            reads: usize,
+            cycle: std::sync::atomic::AtomicUsize,
+            reads: std::sync::atomic::AtomicUsize,
             system: pmon_common::db::MockTable,
             policy: pmon_common::db::MockTable,
             shutdown: watch::Sender<bool>,
         }
         impl PlatformApi for Changing {
-            fn get_major_leak_num_min_sensors(&mut self) -> Result<Option<i64>, PlatformError> {
-                self.reads += 1;
-                Ok(Some(self.minimums[self.cycle - 1]))
+            fn get_major_leak_num_min_sensors(&self) -> Result<Option<i64>, PlatformError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let cycle = self.cycle.load(std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(self.minimums[cycle - 1]))
             }
-            fn get_leak_sensors(
-                &mut self,
-            ) -> Result<Vec<platform_api::LeakSensorInfo>, PlatformError> {
-                if self.cycle > 0 {
+            fn get_leak_sensors(&self) -> Result<Vec<platform_api::LeakSensorInfo>, PlatformError> {
+                let cycle = self.cycle.load(std::sync::atomic::Ordering::SeqCst);
+                if cycle > 0 {
                     assert_eq!(
                         self.system.field("system", "device_leak_status").as_deref(),
-                        Some(self.expected[self.cycle - 1].as_str())
+                        Some(self.expected[cycle - 1].as_str())
                     );
                 }
-                if self.cycle == self.minimums.len() {
+                if cycle == self.minimums.len() {
                     self.shutdown.send(true).unwrap();
                     return Err(PlatformError::Backend("test sequence complete".into()));
                 }
                 self.policy.del("policy").unwrap();
-                if let Some(value) = &self.overrides[self.cycle] {
+                if let Some(value) = &self.overrides[cycle] {
                     self.policy
                         .set(
                             "policy",
@@ -1042,7 +1042,7 @@ mod tests {
                         )
                         .unwrap();
                 }
-                self.cycle += 1;
+                self.cycle.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(["a", "b"]
                     .into_iter()
                     .map(|name| platform_api::LeakSensorInfo {
@@ -1067,8 +1067,8 @@ mod tests {
                 .map(|value| value.map(str::to_string))
                 .collect(),
             expected: expected.iter().map(|value| value.to_string()).collect(),
-            cycle: 0,
-            reads: 0,
+            cycle: std::sync::atomic::AtomicUsize::new(0),
+            reads: std::sync::atomic::AtomicUsize::new(0),
             system: tables.system.clone(),
             policy,
             shutdown,
@@ -1084,7 +1084,7 @@ mod tests {
             None
         );
         assert_eq!(
-            platform.reads,
+            platform.reads.load(std::sync::atomic::Ordering::SeqCst),
             minimums.len(),
             "one platform default read per completed refresh"
         );
@@ -1111,19 +1111,17 @@ mod tests {
     #[test]
     fn a_failed_read_cannot_clear_the_previous_critical_leak() {
         struct Reading {
-            calls: usize,
+            calls: std::sync::atomic::AtomicUsize,
             system: pmon_common::db::MockTable,
             shutdown: watch::Sender<bool>,
         }
         impl PlatformApi for Reading {
-            fn get_leak_sensors(
-                &mut self,
-            ) -> Result<Vec<platform_api::LeakSensorInfo>, PlatformError> {
-                self.calls += 1;
-                if self.calls == 2 {
+            fn get_leak_sensors(&self) -> Result<Vec<platform_api::LeakSensorInfo>, PlatformError> {
+                let calls = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if calls == 2 {
                     return Err(PlatformError::Backend("i2c failure".into()));
                 }
-                if self.calls == 3 {
+                if calls == 3 {
                     assert_eq!(
                         self.system.field("system", "device_leak_status").as_deref(),
                         Some("CRITICAL")
@@ -1143,7 +1141,7 @@ mod tests {
         let tables = MockLeak::new();
         let (shutdown, receiver) = watch::channel(false);
         let mut platform = Reading {
-            calls: 0,
+            calls: std::sync::atomic::AtomicUsize::new(0),
             system: tables.system.clone(),
             shutdown,
         };
@@ -1157,7 +1155,7 @@ mod tests {
             ),
             None
         );
-        assert_eq!(platform.calls, 3);
+        assert_eq!(platform.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     use platform_api::{
@@ -1171,43 +1169,40 @@ mod tests {
     }
 
     impl platform_api::PlatformApi for FakePlatform {
-        fn get_chassis_info(
-            &mut self,
-            _cols: ChassisInfoCols,
-        ) -> Result<ChassisInfo, PlatformError> {
+        fn get_chassis_info(&self, _cols: ChassisInfoCols) -> Result<ChassisInfo, PlatformError> {
             Ok(ChassisInfo::default())
         }
         fn get_thermals(
-            &mut self,
+            &self,
             _: ThermalInfoCols,
             _: &[DeviceKey],
         ) -> Result<Vec<ThermalInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn get_fan_drawers(
-            &mut self,
+            &self,
             _cols: FanDrawerInfoCols,
         ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn get_fans(
-            &mut self,
+            &self,
             _cols: FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn set_fan_led(
-            &mut self,
+            &self,
             _: &platform_api::DeviceKey,
             _: platform_api::LedColor,
         ) -> Result<Option<bool>, PlatformError> {
             Ok(Some(true))
         }
-        fn get_leak_profiles(&mut self) -> Result<Vec<LeakProfile>, PlatformError> {
+        fn get_leak_profiles(&self) -> Result<Vec<LeakProfile>, PlatformError> {
             Ok(self.profiles.clone())
         }
-        fn get_leak_sensors(&mut self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
+        fn get_leak_sensors(&self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
             Ok(self.sensors.clone())
         }
     }
@@ -1456,7 +1451,7 @@ mod tests {
     ) -> impl Fn(watch::Receiver<bool>, Arc<TmStopped>) -> std::io::Result<std::thread::JoinHandle<()>>
     {
         move |_shutdown, stopped| {
-            let mut second = Tm {
+            let second = Tm {
                 calls: std::sync::Arc::clone(&calls),
                 refuse,
                 ..Default::default()
@@ -1479,25 +1474,25 @@ mod tests {
     }
 
     impl PlatformApi for Tm {
-        fn tm_initialize(&mut self) -> Result<(), PlatformError> {
+        fn tm_initialize(&self) -> Result<(), PlatformError> {
             self.calls.lock().unwrap().push("initialize");
             self.answer()
         }
-        fn tm_deinitialize(&mut self) -> Result<(), PlatformError> {
+        fn tm_deinitialize(&self) -> Result<(), PlatformError> {
             self.calls.lock().unwrap().push("deinitialize");
             self.answer()
         }
-        fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+        fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
             Err(PlatformError::NotSupported("tm_get_interval".into()))
         }
-        fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
+        fn tm_run_policy(&self) -> Result<(), PlatformError> {
             self.answer()
         }
-        fn tm_stop(&mut self) -> Result<(), PlatformError> {
+        fn tm_stop(&self) -> Result<(), PlatformError> {
             self.calls.lock().unwrap().push("stop");
             self.answer()
         }
-        fn notify_shutdown(&mut self) -> Result<(), PlatformError> {
+        fn notify_shutdown(&self) -> Result<(), PlatformError> {
             self.calls.lock().unwrap().push("notify");
             let (told, cv) = &*self.shutdown;
             *told.lock().unwrap() = true;
@@ -1746,7 +1741,7 @@ mod tests {
         let did_join = std::sync::Arc::clone(&joined);
         let seen = std::sync::Arc::clone(&calls);
         let start_tm = move |_shutdown, stopped: Arc<TmStopped>| {
-            let mut second = Tm {
+            let second = Tm {
                 calls: std::sync::Arc::clone(&seen),
                 ..Default::default()
             };
@@ -1887,7 +1882,7 @@ mod tests {
 
         struct Unsupported;
         impl PlatformApi for Unsupported {
-            fn tm_initialize(&mut self) -> Result<(), PlatformError> {
+            fn tm_initialize(&self) -> Result<(), PlatformError> {
                 Err(PlatformError::NotSupported("tm_initialize".into()))
             }
         }
@@ -2121,12 +2116,12 @@ mod tests {
         profiles_fail: bool,
         sensors_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        stop: Option<watch::Sender<bool>>,
+        stop: std::sync::Mutex<Option<watch::Sender<bool>>>,
     }
 
     impl PlatformApi for Leaky {
         fn get_leak_profiles(
-            &mut self,
+            &self,
         ) -> Result<Vec<platform_api::LeakProfile>, platform_api::PlatformError> {
             if self.profiles_fail {
                 return Err(platform_api::PlatformError::Backend("no profiles".into()));
@@ -2134,20 +2129,17 @@ mod tests {
             Ok(Vec::new())
         }
         fn get_leak_sensors(
-            &mut self,
+            &self,
         ) -> Result<Vec<platform_api::LeakSensorInfo>, platform_api::PlatformError> {
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.sensors_fail.load(std::sync::atomic::Ordering::SeqCst) {
-                // Recover on the next call rather than on another thread's
-                // timing.  Only when a `stop` was given: without one this is
-                // the plain mock the other tests use.
-                if self.stop.is_some() {
+                if self.stop.lock().unwrap().is_some() {
                     self.sensors_fail
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                 }
                 return Err(platform_api::PlatformError::Backend("sysfs gone".into()));
             }
-            if let Some(tx) = self.stop.take() {
+            if let Some(tx) = self.stop.lock().unwrap().take() {
                 let _ = tx.send(true);
             }
             Ok(Vec::new())
@@ -2176,7 +2168,7 @@ mod tests {
             profiles_fail: true,
             sensors_fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             reads: std::sync::Arc::clone(&reads),
-            stop: Some(tx),
+            stop: std::sync::Mutex::new(Some(tx)),
         };
 
         leak_loop(&mut p, &tables, Duration::from_millis(1), false, rx);
@@ -2339,23 +2331,26 @@ mod tests {
     #[test]
     fn policy_worker_runs_without_telemetry_and_rereads_the_interval() {
         struct Manager {
-            intervals: std::collections::VecDeque<f64>,
-            observed: Vec<f64>,
-            rounds: usize,
+            intervals: std::sync::Mutex<std::collections::VecDeque<f64>>,
+            observed: std::sync::Mutex<Vec<f64>>,
+            rounds: std::sync::atomic::AtomicUsize,
             shutdown: watch::Sender<bool>,
         }
         impl PlatformApi for Manager {
-            fn tm_initialize(&mut self) -> Result<(), PlatformError> {
+            fn tm_initialize(&self) -> Result<(), PlatformError> {
                 Ok(())
             }
-            fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
-                let interval = self.intervals.pop_front().unwrap_or(60.0);
-                self.observed.push(interval);
+            fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
+                let interval = self.intervals.lock().unwrap().pop_front().unwrap_or(60.0);
+                self.observed.lock().unwrap().push(interval);
                 Ok(Some(interval))
             }
-            fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
-                self.rounds += 1;
-                if self.rounds == 3 {
+            fn tm_run_policy(&self) -> Result<(), PlatformError> {
+                let rounds = self
+                    .rounds
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if rounds == 3 {
                     self.shutdown.send(true).unwrap();
                 }
                 Ok(())
@@ -2370,9 +2365,9 @@ mod tests {
             }
         });
         let mut manager = Manager {
-            intervals: [0.002, 0.005, 0.001, 0.003].into(),
-            observed: Vec::new(),
-            rounds: 0,
+            intervals: std::sync::Mutex::new([0.002, 0.005, 0.001, 0.003].into()),
+            observed: std::sync::Mutex::new(Vec::new()),
+            rounds: std::sync::atomic::AtomicUsize::new(0),
             shutdown,
         };
         let stopped = TmStopped::default();
@@ -2380,8 +2375,15 @@ mod tests {
         tm_policy_with(&mut manager, receiver, &stopped);
         let _ = done.send(());
         watchdog.join().unwrap();
-        assert_eq!(manager.rounds, 3, "no telemetry request should be needed");
-        assert_eq!(manager.observed, [0.002, 0.005, 0.001, 0.003]);
+        assert_eq!(
+            manager.rounds.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "no telemetry request should be needed"
+        );
+        assert_eq!(
+            *manager.observed.lock().unwrap(),
+            [0.002, 0.005, 0.001, 0.003]
+        );
     }
 
     #[test]

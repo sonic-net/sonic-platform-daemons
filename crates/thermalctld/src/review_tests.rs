@@ -39,14 +39,14 @@ impl TableLike for Policy {
 }
 
 struct Leaks {
-    reads: usize,
+    reads: AtomicUsize,
     fail_minimum: bool,
 }
 impl PlatformApi for Leaks {
-    fn get_leak_profiles(&mut self) -> Result<Vec<LeakProfile>, PlatformError> {
+    fn get_leak_profiles(&self) -> Result<Vec<LeakProfile>, PlatformError> {
         Ok(vec![])
     }
-    fn get_leak_sensors(&mut self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
+    fn get_leak_sensors(&self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
         Ok(["a", "b"]
             .into_iter()
             .map(|name| LeakSensorInfo {
@@ -58,9 +58,9 @@ impl PlatformApi for Leaks {
             })
             .collect())
     }
-    fn get_major_leak_num_min_sensors(&mut self) -> Result<Option<i64>, PlatformError> {
-        self.reads += 1;
-        if self.fail_minimum && self.reads == 2 {
+    fn get_major_leak_num_min_sensors(&self) -> Result<Option<i64>, PlatformError> {
+        let reads = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_minimum && reads == 2 {
             Err(PlatformError::Backend("minimum unavailable".into()))
         } else {
             Ok(Some(2))
@@ -78,7 +78,7 @@ fn minimum_and_config_read_failures_preserve_major_and_retry() {
             table: MockTable::new(),
         }));
         let mut platform = Leaks {
-            reads: 0,
+            reads: AtomicUsize::new(0),
             fail_minimum,
         };
         let (_shutdown, receiver) = watch::channel(false);
@@ -105,7 +105,8 @@ fn minimum_and_config_read_failures_preserve_major_and_retry() {
             "minimum failure: {fail_minimum}"
         );
         assert_eq!(
-            platform.reads, 3,
+            platform.reads.load(Ordering::SeqCst),
+            3,
             "the next cycle must retry the failed read"
         );
         assert!(db.sensor.is_empty() && db.system.is_empty() && db.profile.is_empty());
@@ -116,10 +117,10 @@ fn minimum_and_config_read_failures_preserve_major_and_retry() {
 fn a_sensor_read_failure_can_stop_during_a_long_poll_interval() {
     struct Broken(watch::Sender<bool>);
     impl PlatformApi for Broken {
-        fn get_leak_profiles(&mut self) -> Result<Vec<LeakProfile>, PlatformError> {
+        fn get_leak_profiles(&self) -> Result<Vec<LeakProfile>, PlatformError> {
             Ok(vec![])
         }
-        fn get_leak_sensors(&mut self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
+        fn get_leak_sensors(&self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
             self.0.send(true).unwrap();
             Err(PlatformError::Backend("sensor unavailable".into()))
         }
@@ -150,7 +151,7 @@ fn a_startup_read_failure_still_clears_the_tables_it_can_reach() {
     assert_eq!(
         leak_loop(
             &mut Leaks {
-                reads: 0,
+                reads: AtomicUsize::new(0),
                 fail_minimum: false
             },
             &db.tables,
@@ -232,7 +233,7 @@ async fn state_db_loss_stops_leak_worker(config_unavailable: bool) {
     struct MonitorPlatform;
     impl PlatformApi for MonitorPlatform {
         fn get_fan_drawers(
-            &mut self,
+            &self,
             _: FanDrawerInfoCols,
         ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
             Ok(vec![FanDrawerInfo {
@@ -240,13 +241,13 @@ async fn state_db_loss_stops_leak_worker(config_unavailable: bool) {
                 ..Default::default()
             }])
         }
-        fn get_fans(&mut self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
+        fn get_fans(&self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
             Ok(vec![])
         }
-        fn tm_stop(&mut self) -> Result<(), PlatformError> {
+        fn tm_stop(&self) -> Result<(), PlatformError> {
             Ok(())
         }
-        fn notify_shutdown(&mut self) -> Result<(), PlatformError> {
+        fn notify_shutdown(&self) -> Result<(), PlatformError> {
             Ok(())
         }
     }
@@ -302,14 +303,14 @@ async fn state_db_loss_stops_leak_worker(config_unavailable: bool) {
             };
             let worker = std::thread::spawn(move || {
                 struct Active {
-                    entered: Option<std::sync::mpsc::Sender<()>>,
+                    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
                 }
                 impl PlatformApi for Active {
-                    fn get_leak_profiles(&mut self) -> Result<Vec<LeakProfile>, PlatformError> {
+                    fn get_leak_profiles(&self) -> Result<Vec<LeakProfile>, PlatformError> {
                         Ok(vec![])
                     }
-                    fn get_leak_sensors(&mut self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
-                        if let Some(entered) = self.entered.take() {
+                    fn get_leak_sensors(&self) -> Result<Vec<LeakSensorInfo>, PlatformError> {
+                        if let Some(entered) = self.entered.lock().unwrap().take() {
                             entered.send(()).unwrap();
                         }
                         Ok(vec![])
@@ -318,7 +319,9 @@ async fn state_db_loss_stops_leak_worker(config_unavailable: bool) {
                 assert_eq!(
                     leak_loop(
                         &mut Active {
-                            entered: (!config_unavailable).then_some(entered)
+                            entered: std::sync::Mutex::new(
+                                (!config_unavailable).then_some(entered)
+                            )
                         },
                         &tables,
                         Duration::from_millis(1),
@@ -354,22 +357,22 @@ async fn state_db_loss_stops_leak_worker(config_unavailable: bool) {
 #[test]
 fn policy_failures_are_error_logs_and_do_not_stop_later_rounds() {
     struct Manager {
-        calls: usize,
+        calls: AtomicUsize,
         shutdown: watch::Sender<bool>,
     }
     impl PlatformApi for Manager {
-        fn tm_initialize(&mut self) -> Result<(), PlatformError> {
+        fn tm_initialize(&self) -> Result<(), PlatformError> {
             Ok(())
         }
-        fn tm_deinitialize(&mut self) -> Result<(), PlatformError> {
+        fn tm_deinitialize(&self) -> Result<(), PlatformError> {
             Ok(())
         }
-        fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+        fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
             Ok(Some(0.001))
         }
-        fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
-            self.calls += 1;
-            if self.calls == 1 {
+        fn tm_run_policy(&self) -> Result<(), PlatformError> {
+            let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if calls == 1 {
                 return Err(PlatformError::Backend("ValueError('bad policy')".into()));
             }
             self.shutdown.send_replace(true);
@@ -378,11 +381,14 @@ fn policy_failures_are_error_logs_and_do_not_stop_later_rounds() {
     }
     let log = pmon_common::logging::capture();
     let (shutdown, receiver) = watch::channel(false);
-    let mut manager = Manager { calls: 0, shutdown };
+    let mut manager = Manager {
+        calls: AtomicUsize::new(0),
+        shutdown,
+    };
     let stopped = TmStopped::default();
     stopped.notify();
     tm_policy_with(&mut manager, receiver, &stopped);
-    assert_eq!(manager.calls, 2);
+    assert_eq!(manager.calls.load(Ordering::SeqCst), 2);
     assert!(log.logged(
         log::Level::Error,
         "Caught exception while running thermal policy - ValueError('bad policy')"
@@ -393,7 +399,7 @@ fn policy_failures_are_error_logs_and_do_not_stop_later_rounds() {
 fn policy_interval_validation_is_tested_on_the_actual_worker() {
     struct Manager(Option<f64>);
     impl PlatformApi for Manager {
-        fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+        fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
             Ok(self.0)
         }
     }
@@ -429,36 +435,36 @@ async fn policy_runs_after_successful_unsupported_and_failed_initialization() {
         };
         struct Manager {
             initialization: Result<(), PlatformError>,
-            initialized: bool,
-            ran: bool,
-            deinitialized: bool,
+            initialized: std::sync::atomic::AtomicBool,
+            ran: std::sync::atomic::AtomicBool,
+            deinitialized: std::sync::atomic::AtomicBool,
             shutdown: watch::Sender<bool>,
         }
         impl PlatformApi for Manager {
-            fn tm_initialize(&mut self) -> Result<(), PlatformError> {
-                self.initialized = true;
+            fn tm_initialize(&self) -> Result<(), PlatformError> {
+                self.initialized.store(true, Ordering::SeqCst);
                 self.initialization.clone()
             }
-            fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+            fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
                 Ok(Some(0.001))
             }
-            fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
-                assert!(self.initialized);
-                self.ran = true;
+            fn tm_run_policy(&self) -> Result<(), PlatformError> {
+                assert!(self.initialized.load(Ordering::SeqCst));
+                self.ran.store(true, Ordering::SeqCst);
                 self.shutdown.send_replace(true);
                 Ok(())
             }
-            fn tm_deinitialize(&mut self) -> Result<(), PlatformError> {
-                self.deinitialized = true;
+            fn tm_deinitialize(&self) -> Result<(), PlatformError> {
+                self.deinitialized.store(true, Ordering::SeqCst);
                 Ok(())
             }
         }
         let (shutdown, receiver) = watch::channel(false);
         let mut manager = Manager {
             initialization,
-            initialized: false,
-            ran: false,
-            deinitialized: false,
+            initialized: std::sync::atomic::AtomicBool::new(false),
+            ran: std::sync::atomic::AtomicBool::new(false),
+            deinitialized: std::sync::atomic::AtomicBool::new(false),
             shutdown,
         };
         let stopped = TmStopped::default();
@@ -467,9 +473,9 @@ async fn policy_runs_after_successful_unsupported_and_failed_initialization() {
         tm_policy_loop(&mut manager, receiver, &stopped).await;
         assert_eq!(begin.elapsed(), expected_first_wait);
         assert!(
-            manager.ran,
+            manager.ran.load(Ordering::SeqCst),
             "initialization errors must not disable policy rounds"
         );
-        assert!(manager.deinitialized);
+        assert!(manager.deinitialized.load(Ordering::SeqCst));
     }
 }

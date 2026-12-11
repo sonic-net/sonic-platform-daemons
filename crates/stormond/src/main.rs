@@ -587,19 +587,19 @@ mod tests {
         }
 
         struct Slow {
-            calls: usize,
+            calls: std::sync::atomic::AtomicUsize,
             blocked: std::sync::mpsc::Sender<()>,
-            release: std::sync::mpsc::Receiver<()>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
             finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
         }
         impl PlatformApi for Slow {
             fn get_storage_devices(
-                &mut self,
+                &self,
             ) -> Result<Vec<StorageDeviceInfo>, platform_api::PlatformError> {
-                self.calls += 1;
-                if self.calls == 2 {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if call == 2 {
                     self.blocked.send(()).unwrap();
-                    self.release.recv().unwrap();
+                    self.release.lock().unwrap().recv().unwrap();
                     self.finished
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -610,9 +610,9 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut worker = StorageWorker::new(Slow {
-            calls: 0,
+            calls: std::sync::atomic::AtomicUsize::new(0),
             blocked,
-            release: wait,
+            release: std::sync::Mutex::new(wait),
             finished: std::sync::Arc::clone(&finished),
         })
         .unwrap();
@@ -1187,14 +1187,14 @@ mod tests {
     struct FakePlatform {
         devices: Vec<StorageDeviceInfo>,
         fail: bool,
-        calls: usize,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl PlatformApi for FakePlatform {
         fn get_storage_devices(
-            &mut self,
+            &self,
         ) -> Result<Vec<StorageDeviceInfo>, platform_api::PlatformError> {
-            self.calls += 1;
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
                 return Err(platform_api::PlatformError::Backend(
                     "smartctl missing".into(),
@@ -1215,7 +1215,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 2,
@@ -1234,7 +1234,11 @@ mod tests {
         )
         .await;
         assert_eq!(code, 143);
-        assert_eq!(p.calls, 3, "published before each wait, including the last");
+        assert_eq!(
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "published before each wait, including the last"
+        );
         assert_eq!(t.field("sda", "total_fsio_reads").as_deref(), Some("4242"));
         assert!(
             path.exists(),
@@ -1261,7 +1265,7 @@ mod tests {
             let mut p = FakePlatform {
                 devices: vec![disk("sda")],
                 fail: false,
-                calls: 0,
+                calls: Default::default(),
             };
             let mut cycles = Cycles::Fixed { remaining: 0, code };
 
@@ -1297,7 +1301,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 1,
@@ -1329,7 +1333,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![],
             fail: true,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 2,
@@ -1353,16 +1357,16 @@ mod tests {
     /// finds a different polling interval waiting for it.
     struct Retuning {
         config: MockTable,
-        calls: u64,
+        calls: std::sync::atomic::AtomicU64,
     }
 
     impl PlatformApi for Retuning {
         fn get_storage_devices(
-            &mut self,
+            &self,
         ) -> Result<Vec<StorageDeviceInfo>, platform_api::PlatformError> {
-            self.calls += 1;
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             // Read after this cycle's reload, so it is the next cycle's value.
-            let next = (60 * (self.calls + 1)).to_string();
+            let next = (60 * (call + 1)).to_string();
             self.config
                 .set(INTERVALS_KEY, &[("daemon_polling_interval", next)])
                 .unwrap();
@@ -1391,7 +1395,7 @@ mod tests {
             .unwrap();
         let mut p = Retuning {
             config: config.clone(),
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 2,
@@ -1409,7 +1413,11 @@ mod tests {
             &mut cycles,
         )
         .await;
-        assert_eq!(p.calls, 3, "three passes");
+        assert_eq!(
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "three passes"
+        );
         for secs in [60, 120, 180] {
             assert!(
                 log.logged(
@@ -1453,7 +1461,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 2,
@@ -1486,7 +1494,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 2,
@@ -1504,7 +1512,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, 143, "ran to the end");
-        assert_eq!(p.calls, 3);
+        assert_eq!(p.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             sync_times(&t),
             0,
@@ -1582,7 +1590,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 5,
@@ -1600,7 +1608,11 @@ mod tests {
         )
         .await;
         assert_eq!(code, ERR_DB_WRITE);
-        assert_eq!(p.calls, 1, "stopped at the first sync");
+        assert_eq!(
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "stopped at the first sync"
+        );
         assert!(
             log.logged(
                 log::Level::Info,
@@ -1767,7 +1779,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![],
             fail: true,
-            calls: 0,
+            calls: Default::default(),
         };
         let code = start(
             &mut p,
@@ -1799,7 +1811,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let code = start(
             &mut p,
@@ -1826,7 +1838,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let code = start(
             &mut p,
@@ -1872,7 +1884,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         start(
             &mut p,
@@ -1885,7 +1897,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            p.calls, 2,
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
             "start-up and the second cycle; the first reuses start-up's"
         );
         assert!(
@@ -1906,7 +1919,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![disk("sda")],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut handed = disk("sda");
         handed.fs_io_reads = Some(7);
@@ -1925,7 +1938,7 @@ mod tests {
             &mut cycles,
         )
         .await;
-        assert_eq!(p.calls, 0);
+        assert_eq!(p.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(t.field("sda", "latest_fsio_reads").as_deref(), Some("7"));
     }
 
@@ -1939,7 +1952,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let code = start(
             &mut p,
@@ -1953,7 +1966,8 @@ mod tests {
         .await;
         assert_eq!(code, ERR_DB_WRITE);
         assert_eq!(
-            p.calls, 0,
+            p.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
             "the disks are not even read without somewhere to put them"
         );
     }
@@ -2025,7 +2039,7 @@ mod tests {
         let mut p = FakePlatform {
             devices: vec![],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 3,
@@ -2071,7 +2085,7 @@ mod tests {
         let mut platform = FakePlatform {
             devices: vec![unavailable],
             fail: false,
-            calls: 0,
+            calls: Default::default(),
         };
         let mut cycles = Cycles::Fixed {
             remaining: 1,

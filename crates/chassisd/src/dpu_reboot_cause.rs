@@ -522,11 +522,11 @@ mod tests {
     }
 
     impl PlatformApi for Dpus {
-        fn get_module_key(&mut self, _name: &str) -> Result<Option<DeviceKey>, PlatformError> {
+        fn get_module_key(&self, _name: &str) -> Result<Option<DeviceKey>, PlatformError> {
             self.key.clone()
         }
         fn get_module_reboot_cause(
-            &mut self,
+            &self,
             key: &DeviceKey,
         ) -> Result<ModuleRebootCause, PlatformError> {
             assert_eq!(
@@ -549,7 +549,7 @@ mod tests {
     struct Untouched;
 
     impl PlatformApi for Untouched {
-        fn get_module_key(&mut self, _name: &str) -> Result<Option<DeviceKey>, PlatformError> {
+        fn get_module_key(&self, _name: &str) -> Result<Option<DeviceKey>, PlatformError> {
             panic!("the platform must not be asked")
         }
     }
