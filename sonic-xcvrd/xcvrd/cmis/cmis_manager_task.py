@@ -20,9 +20,9 @@ try:
         CMIS_STATE_DP_INIT, CMIS_STATE_DP_TXON, CMIS_STATE_READY,
         CMIS_STATE_REMOVED, CMIS_STATE_FAILED, CMIS_TERMINAL_STATES
     )
-    from ..xcvrd_utilities.xcvr_table_helper import XcvrTableHelper
+    from ..xcvrd_utilities.xcvr_table_helper import XcvrTableHelper, TRANSCEIVER_STATUS_SW_TABLE
     from ..xcvrd_utilities import port_event_helper
-    from ..xcvrd_utilities.port_event_helper import PortChangeObserver
+    from ..xcvrd_utilities.port_event_helper import PortChangeObserver, DEFAULT_PORT_TBL_MAP
     from ..xcvrd_utilities import media_settings_parser
     from ..xcvrd_utilities import optics_si_parser
     from ..xcvrd_utilities import sfp_status_helper
@@ -45,6 +45,10 @@ class CmisManagerTask(threading.Thread):
     CMIS_MODULE_TYPES    = ['QSFP-DD', 'QSFP_DD', 'OSFP', 'OSFP-8X', 'QSFP+C', 'CPO']
     CMIS_MAX_HOST_LANES    = 8
     CMIS_EXPIRATION_BUFFER_MS = 2
+    PORT_TBL_MAP = [
+        *DEFAULT_PORT_TBL_MAP,
+        {'STATE_DB': TRANSCEIVER_STATUS_SW_TABLE, 'FILTER': ['status']},
+    ]
 
     def __init__(self, namespaces, port_mapping, port_obj_dict, main_thread_stop_event, skip_cmis_mgr=False):
         threading.Thread.__init__(self)
@@ -149,6 +153,9 @@ class CmisManagerTask(threading.Thread):
             if lport not in self.port_dict:
                 self.port_dict[lport] = {"asic_id": port_change_event.asic_id,
                                          "forced_tx_disabled": False}
+            if port_change_event.table_name == TRANSCEIVER_STATUS_SW_TABLE:
+                self.handle_status_sw_update(lport, port_change_event.port_dict)
+                return
             if pport >= 0:
                 self.port_dict[lport]['index'] = pport
             if 'speed' in port_change_event.port_dict and port_change_event.port_dict['speed'] != 'N/A':
@@ -169,6 +176,10 @@ class CmisManagerTask(threading.Thread):
             self.force_cmis_reinit(lport, 0)
 
         elif port_change_event.event_type == port_change_event.PORT_DEL:
+            if port_change_event.table_name == TRANSCEIVER_STATUS_SW_TABLE:
+                if lport in self.port_dict:
+                    self.port_dict[lport].pop('sfp_status', None)
+                return
             # In handling the DEL event, the following two scenarios must be considered:
             # 1. PORT_DEL event due to transceiver plug-out
             # 2. PORT_DEL event due to Dynamic Port Breakout (DPB)
@@ -202,11 +213,33 @@ class CmisManagerTask(threading.Thread):
             # set SW_CMIS_STATE to REMOVED. Additionally, for DEL EVENTS from CONFIG_DB due to DPB,
             # remove the lport from port_dict.
             if lport in self.port_dict:
+                self.port_dict[lport].pop('sfp_status', None)
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
 
             if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
                 self.clear_decomm_pending(lport)
                 self.port_dict.pop(lport)
+
+    def handle_status_sw_update(self, lport, port_dict):
+        """
+        Track SFP status transitions from STATE_DB|TRANSCEIVER_STATUS_SW and
+        trigger CMIS re-initialization when a port recovers from an error state.
+
+        Status values: '0' (removed), '1' (inserted), any other value (error bitmap).
+        Ignores initial observations (prev_status is None) and error -> removed -> inserted
+        transitions (which are handled by the TRANSCEIVER_INFO SET path).
+        """
+        status = port_dict.get('status')
+        if status is None:
+            return
+        prev_status = self.port_dict[lport].get('sfp_status')
+        self.port_dict[lport]['sfp_status'] = status
+        if (status == sfp_status_helper.SFP_STATUS_INSERTED and
+                prev_status not in (None, sfp_status_helper.SFP_STATUS_INSERTED,
+                                    sfp_status_helper.SFP_STATUS_REMOVED)):
+            self.log_notice("{}: recovered from SFP error status {} to inserted, triggering CMIS re-init".format(
+                lport, prev_status))
+            self.force_cmis_reinit(lport, 0)
 
     def get_cmis_dp_init_duration_secs(self, api):
         return api.get_datapath_init_duration()/1000
@@ -1489,7 +1522,8 @@ class CmisManagerTask(threading.Thread):
         # APPL_DB for CONFIG updates, and STATE_DB for insertion/removal
         port_change_observer = PortChangeObserver(self.namespaces, helper_logger,
                                                   self.task_stopping_event,
-                                                  self.on_port_update_event)
+                                                  self.on_port_update_event,
+                                                  port_tbl_map=self.PORT_TBL_MAP)
 
         while not self.task_stopping_event.is_set():
             # Handle port change event from main thread

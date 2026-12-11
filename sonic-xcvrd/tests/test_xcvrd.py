@@ -2960,6 +2960,84 @@ class TestXcvrdScript(object):
                                                   {'host_tx_ready': 'true'}))
         assert task.port_dict['Ethernet2']['host_tx_ready'] == 'true'
 
+    def test_CmisManagerTask_port_tbl_map_subscribes_to_status_sw(self):
+        port_mapping = PortMapping()
+        stop_event = threading.Event()
+        task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event)
+        task.task_stopping_event.set()
+        with patch('xcvrd.cmis.cmis_manager_task.PortChangeObserver') as mock_observer:
+            task.task_worker()
+            assert mock_observer.call_args.kwargs['port_tbl_map'] == CmisManagerTask.PORT_TBL_MAP
+
+        assert {'STATE_DB': 'TRANSCEIVER_STATUS_SW', 'FILTER': ['status']} in CmisManagerTask.PORT_TBL_MAP
+
+    def test_CmisManagerTask_reinit_on_sfp_error_recovery(self):
+        port_mapping = PortMapping()
+        for lport, pport in (('Ethernet0', 1), ('Ethernet8', 2)):
+            port_mapping.handle_port_change_event(
+                PortChangeEvent(lport, pport, 0, PortChangeEvent.PORT_ADD))
+
+        stop_event = threading.Event()
+        task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event)
+        task.force_cmis_reinit = MagicMock()
+
+        def status_event(lport, fvp):
+            return PortChangeEvent(lport, -1, 0, PortChangeEvent.PORT_SET, fvp,
+                                   db_name='STATE_DB', table_name='TRANSCEIVER_STATUS_SW')
+
+        # Initial inserted status does not trigger an extra re-init.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '1'}))
+        assert task.force_cmis_reinit.call_count == 0
+
+        # Entering an error state records the status without re-initializing.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        assert task.port_dict['Ethernet0']['sfp_status'] == '5'
+        assert task.force_cmis_reinit.call_count == 0
+
+        # Missing status field (e.g. cmis_state-only update) preserves sfp_status.
+        task.on_port_update_event(status_event('Ethernet0', {}))
+        assert task.port_dict['Ethernet0']['sfp_status'] == '5'
+        assert task.force_cmis_reinit.call_count == 0
+
+        # Recovering from error status to inserted triggers CMIS re-init.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '1'}))
+        task.force_cmis_reinit.assert_called_once_with('Ethernet0', 0)
+
+        # Error -> removed -> inserted does not trigger a duplicate re-init.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        task.on_port_update_event(status_event('Ethernet0', {'status': '0'}))
+        task.on_port_update_event(status_event('Ethernet0', {'status': '1'}))
+        assert task.force_cmis_reinit.call_count == 1
+
+        # Chained error codes (5 -> 7 -> 1) trigger re-init on recovery.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        task.on_port_update_event(status_event('Ethernet0', {'status': '7'}))
+        task.on_port_update_event(status_event('Ethernet0', {'status': '1'}))
+        assert task.force_cmis_reinit.call_count == 2
+
+        # Non-owned port events are ignored.
+        task.on_port_update_event(status_event('Ethernet8', {'status': '5'}))
+        task.on_port_update_event(status_event('Ethernet8', {'status': '1'}))
+        assert task.force_cmis_reinit.call_count == 2
+
+        # PORT_DEL on TRANSCEIVER_STATUS_SW clears sfp_status without writing cmis_state=REMOVED.
+        task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        assert task.port_dict['Ethernet0']['sfp_status'] == '5'
+        task.on_port_update_event(PortChangeEvent('Ethernet0', -1, 0, PortChangeEvent.PORT_DEL, {},
+                                                  db_name='STATE_DB', table_name='TRANSCEIVER_STATUS_SW'))
+        assert 'sfp_status' not in task.port_dict['Ethernet0']
+        task.update_port_transceiver_status_table_sw_cmis_state.assert_not_called()
+
+        # PORT_DEL on TRANSCEIVER_INFO clears sfp_status and marks CMIS state REMOVED.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        assert task.port_dict['Ethernet0']['sfp_status'] == '5'
+        task.on_port_update_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_DEL, {},
+                                                  db_name='STATE_DB', table_name='TRANSCEIVER_INFO'))
+        assert 'sfp_status' not in task.port_dict['Ethernet0']
+        task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+            'Ethernet0', CMIS_STATE_REMOVED)
+
     def test_SffManagerTask_handle_port_change_event(self):
         stop_event = threading.Event()
         task = SffManagerTask(DEFAULT_NAMESPACE, stop_event, MagicMock(), helper_logger)
