@@ -616,28 +616,21 @@ class TestXcvrdScript(object):
         xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
         port_mapping = PortMapping()
 
-        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", None, NPU_SI_SETTINGS_SYNC_STATUS_KEY) == None
+        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", None, "test_si_key") == None
 
         port_mapping.get_asic_id_for_logical_port = MagicMock(return_value=0)
         xcvr_table_helper.get_state_port_tbl = MagicMock(return_value=None)
-        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, NPU_SI_SETTINGS_SYNC_STATUS_KEY) == None
+        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, "test_si_key") == None
 
         mock_state_port_table = MagicMock()
         xcvr_table_helper.get_state_port_tbl = MagicMock(return_value=mock_state_port_table)
         mock_state_port_table.get = MagicMock(return_value=(None, None))
-        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, NPU_SI_SETTINGS_SYNC_STATUS_KEY) == None
+        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, "test_si_key") == None
 
         mock_state_port_table.get = MagicMock(return_value=(True, {'A' : 'B'}))
-        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, NPU_SI_SETTINGS_SYNC_STATUS_KEY) == None
-        mock_state_port_table.get = MagicMock(return_value=(True, {NPU_SI_SETTINGS_SYNC_STATUS_KEY : NPU_SI_SETTINGS_DEFAULT_VALUE}))
-        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, NPU_SI_SETTINGS_SYNC_STATUS_KEY) == NPU_SI_SETTINGS_DEFAULT_VALUE
-
-    def test_is_npu_si_settings_update_required(self):
-        xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
-        port_mapping = PortMapping()
-        xcvr_table_helper.get_state_db_port_table_val_by_key = MagicMock(side_effect=[None, NPU_SI_SETTINGS_NOTIFIED_VALUE])
-        assert xcvr_table_helper.is_npu_si_settings_update_required("Ethernet0", port_mapping)
-        assert not xcvr_table_helper.is_npu_si_settings_update_required("Ethernet0", port_mapping)
+        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, "test_si_key") == None
+        mock_state_port_table.get = MagicMock(return_value=(True, {"test_si_key" : "test_default"}))
+        assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, "test_si_key") == "test_default"
 
     @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
@@ -1944,7 +1937,7 @@ class TestXcvrdScript(object):
         with patch.multiple('xcvrd.xcvrd_utilities.media_settings_parser',
                             get_media_settings_key=MagicMock(return_value={'vendor_key':'INNOLIGHT-X-DDDDD-NNN', 'media_key': 'QSFP28-100GBASE-CR4', 'lane_speed_key': None, 'medium_lane_speed_key': 'UNKNOWN'}),
                             get_speed_lane_count_and_subport=MagicMock(return_value=(100000, 4, 0))):
-            self._check_notify_media_setting(1)
+            self._check_notify_media_setting(1, expect_unavail=True)
 
         # Test default value in the case of no matched lane speed for 800G copper transceiver (lane speed 100G)
         with patch.multiple('xcvrd.xcvrd_utilities.media_settings_parser',
@@ -1964,6 +1957,156 @@ class TestXcvrdScript(object):
         # Test with sfp not present
         with patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=False)):
             self._check_notify_media_setting(1)
+
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.media_settings_present', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value=''))
+    def test_notify_media_setting_warm_upgrade_publishes_unavail(self, mock_unavail):
+        # Warm-upgrade guard (one-shot, boot-present ports only): a warm boot from an image that never
+        # wrote si_settings_notification (field absent) with the MAC retained up (host_tx_ready 'true')
+        # must publish UNAVAIL, not NOTIFIED, so orchagent does not reprogram/bounce the live MAC. It
+        # applies on a replay/re-scan publish (protect_retained_up=True) and only on a warm (not fast) boot.
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.get_si_settings_notification.return_value = None     # field absent
+        xcvr_table_helper.get_state_db_port_table_val_by_key.return_value = 'true'  # MAC up
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+
+        # Boot scan + warm (not fast): the guard fires -> UNAVAIL.
+        with patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=False)):
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping, protect_retained_up=True)
+        mock_unavail.assert_called_once_with('Ethernet0', xcvr_table_helper, port_mapping)
+
+        # Boot scan + fast reboot: the ASIC re-inits (MAC really down), so the guard must NOT fire --
+        # NOTIFIED is safe and required. Prove it fell through to the normal publish path.
+        mock_unavail.reset_mock()
+        with patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0))), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping, protect_retained_up=True)
+        mock_key.assert_called()  # entered the normal publish path; the warm-upgrade guard did not short-circuit
+
+        # A later physical SFP insert (protect_retained_up defaults False) must NOT take the guard path, even
+        # though the warm-restore flag is still set for the whole uptime (restore_count clears only on
+        # a cold start). It gets NOTIFIED -- this is the fix for the empty-cage-insert-after-warm-reboot
+        # case where the old inline guard wrongly stamped every post-reboot insert UNAVAIL.
+        mock_unavail.reset_mock()
+        with patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=False)), \
+             patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0))), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_key.assert_called()  # insert fell through to the NOTIFIED path; the warm-upgrade guard did not fire
+
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    def test_notify_media_setting_skips_when_already_notified(self, mock_unavail, mock_key):
+        # NOTIFIED is the hard terminal: when APPL_DB already holds NOTIFIED, notify_media_setting
+        # re-publishes nothing (keeps a warm restart hitless, no serdes reprogram on an up MAC).
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = False
+        xcvr_table_helper.get_si_settings_notification.return_value = SI_SETTINGS_NOTIFIED_VALUE
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_unavail.assert_not_called()
+        mock_key.assert_not_called()  # never reached the publish path
+
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.media_settings_present', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value=''))
+    @patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=False))
+    @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0)))
+    def test_notify_media_setting_unavail_is_soft_terminal(self, mock_unavail):
+        # UNAVAIL is a soft terminal: unlike NOTIFIED it must NOT hard-skip, so a later successful read
+        # (e.g. after an EEPROM-retry give-up) can upgrade the port to NOTIFIED. Prove notify_media_setting
+        # falls through to the publish path when APPL_DB already holds UNAVAIL.
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = False
+        xcvr_table_helper.get_si_settings_notification.return_value = SI_SETTINGS_UNAVAIL_VALUE
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_key.assert_called()  # UNAVAIL did not hard-skip; reached the publish path (upgradeable)
+
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.media_settings_present', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value=''))
+    @patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=False))
+    @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0)))
+    def test_notify_media_setting_retained_up_guard(self, mock_unavail):
+        # protect_retained_up: on a replay publish, an already-up MAC with an absent/UNAVAIL field gets
+        # UNAVAIL (not NOTIFIED) to avoid a serdes-reprogram bounce - unless this run gave up (then upgrade).
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+
+        def make_helper(field, host_tx_ready='true'):
+            h = MagicMock()
+            # Mirror the real helper: a terminal value (NOTIFIED/UNAVAIL) is "no update required".
+            h.is_si_settings_update_required.return_value = field in (None, SI_SETTINGS_DEFAULT_VALUE)
+            h.get_si_settings_notification.return_value = field
+            h.get_state_db_port_table_val_by_key.return_value = host_tx_ready
+            return h
+
+        # (a) UNAVAIL retained + MAC up -> guard fires -> UNAVAIL, never reaches the NOTIFIED path.
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, make_helper(SI_SETTINGS_UNAVAIL_VALUE),
+                                                       port_mapping, protect_retained_up=True)
+        mock_unavail.assert_called_once()
+        mock_key.assert_not_called()
+
+        # (b) Same, but this run gave up -> guard skipped -> upgrade to NOTIFIED (bounce to real serdes).
+        mock_unavail.reset_mock()
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, make_helper(SI_SETTINGS_UNAVAIL_VALUE),
+                                                       port_mapping, protect_retained_up=True, gave_up_this_run=True)
+        mock_key.assert_called()  # guard skipped (reached the publish path) -> upgradeable to NOTIFIED
+
+        # (c) Fresh gated port: field absent + MAC down -> guard skipped -> NOTIFIED.
+        mock_unavail.reset_mock()
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, make_helper(None, host_tx_ready='false'),
+                                                       port_mapping, protect_retained_up=True)
+        mock_key.assert_called()  # guard skipped (MAC down) -> reached the NOTIFIED publish path
+
+    def test_notify_si_settings_unavailable_idempotent(self):
+        # notify_si_settings_unavailable must not re-write APPL_DB when the field is already UNAVAIL
+        # (avoids churn on the 60s give-up retry and keeps warm restart hitless); it writes otherwise.
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        app_tbl = MagicMock()
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.get_app_port_tbl.return_value = app_tbl
+
+        # Already UNAVAIL -> no re-write.
+        xcvr_table_helper.get_si_settings_notification.return_value = SI_SETTINGS_UNAVAIL_VALUE
+        media_settings_parser.notify_si_settings_unavailable('Ethernet0', xcvr_table_helper, port_mapping)
+        app_tbl.set.assert_not_called()
+
+        # Field absent -> writes UNAVAIL.
+        xcvr_table_helper.get_si_settings_notification.return_value = None
+        media_settings_parser.notify_si_settings_unavailable('Ethernet0', xcvr_table_helper, port_mapping)
+        app_tbl.set.assert_called()
+
+    def test_is_si_settings_update_required_value_awareness(self):
+        # Publish only when APPL_DB has no terminal value: absent or DEFAULT -> True (publish);
+        # NOTIFIED / UNAVAIL -> False (already notified, skip).
+        helper = MagicMock()
+        port_mapping = MagicMock()
+        for val, expected in [(None, True),
+                              (SI_SETTINGS_DEFAULT_VALUE, True),
+                              (SI_SETTINGS_NOTIFIED_VALUE, False),
+                              (SI_SETTINGS_UNAVAIL_VALUE, False)]:
+            helper.get_si_settings_notification.return_value = val
+            assert XcvrTableHelper.is_si_settings_update_required(
+                helper, 'Ethernet0', port_mapping) is expected
 
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
@@ -1987,7 +2130,7 @@ class TestXcvrdScript(object):
         expected = '{"attributes":[{"XYZ":{"value":[10,11]}}]}'
 
         xcvr_table_helper = MagicMock()
-        xcvr_table_helper.is_npu_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
         xcvr_table_helper.get_cfg_port_tbl = MagicMock(return_value=MagicMock())
         xcvr_table_helper.get_gearbox_line_lanes_dict = MagicMock(return_value={})
         app_port_tbl = MagicMock()
@@ -2019,7 +2162,8 @@ class TestXcvrdScript(object):
         assert set_key == 'Ethernet0'
         result_dict = dict(fvs)
         assert result_dict == {
-            media_settings_parser.CustomMediaSettingsParser.CUSTOM_SERDES_ATTRS_KEY_IN_DB: expected
+            media_settings_parser.CustomMediaSettingsParser.CUSTOM_SERDES_ATTRS_KEY_IN_DB: expected,
+            media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY: media_settings_parser.SI_SETTINGS_NOTIFIED_VALUE,
         }
 
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
@@ -2033,7 +2177,7 @@ class TestXcvrdScript(object):
         }
 
         xcvr_table_helper = MagicMock()
-        xcvr_table_helper.is_npu_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
         xcvr_table_helper.get_cfg_port_tbl = MagicMock(return_value=MagicMock())
         xcvr_table_helper.get_gearbox_line_lanes_dict = MagicMock(return_value={})
         app_port_tbl = MagicMock()
@@ -2060,7 +2204,14 @@ class TestXcvrdScript(object):
                             get_custom_media_settings_value=MagicMock(return_value=custom_media_dict)):
             media_settings_parser.notify_media_setting('Ethernet0', transceiver_dict, xcvr_table_helper, port_mapping)
 
-        assert not app_port_tbl.set.called
+        # No serializable media payload: publish SI_SETTINGS_UNAVAIL so orchagent
+        # stops deferring and brings the port up on default serdes.
+        assert app_port_tbl.set.called
+        set_key, fvs = app_port_tbl.set.call_args[0]
+        assert set_key == 'Ethernet0'
+        assert dict(fvs) == {
+            media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY: media_settings_parser.SI_SETTINGS_UNAVAIL_VALUE
+        }
         assert not state_port_tbl.set.called
 
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
@@ -2071,7 +2222,7 @@ class TestXcvrdScript(object):
     def test_notify_media_setting_mixed_settings(self):
         expected_custom = '{"attributes":[{"XYZ":{"value":[20,21]}}]}'
         xcvr_table_helper = MagicMock()
-        xcvr_table_helper.is_npu_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
         xcvr_table_helper.get_cfg_port_tbl = MagicMock(return_value=MagicMock())
         xcvr_table_helper.get_gearbox_line_lanes_dict = MagicMock(return_value={})
         app_port_tbl = MagicMock()
@@ -2107,6 +2258,7 @@ class TestXcvrdScript(object):
             'post1': '0x00000006,0x00000006',
             'regn_bfm1n': '0x000000aa,0x000000aa',
             media_settings_parser.CustomMediaSettingsParser.CUSTOM_SERDES_ATTRS_KEY_IN_DB: expected_custom,
+            media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY: media_settings_parser.SI_SETTINGS_NOTIFIED_VALUE,
         }
 
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
@@ -2152,7 +2304,7 @@ class TestXcvrdScript(object):
                                           'lane_speed_key': 'speed:25G', 'medium_lane_speed_key': 'OPTICAL25'})):
             self._check_notify_media_setting_with_gearbox(1, 4, 4)
 
-    def _check_notify_media_setting(self, index, expected_found=False, expected_value=None, xcvr_info_dict=None):
+    def _check_notify_media_setting(self, index, expected_found=False, expected_value=None, xcvr_info_dict=None, expect_unavail=False):
         xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
         cfg_port_tbl = MagicMock()
         mock_cfg_table = xcvr_table_helper.get_cfg_port_tbl = MagicMock(return_value=cfg_port_tbl)
@@ -2170,13 +2322,25 @@ class TestXcvrdScript(object):
         } if xcvr_info_dict is None else xcvr_info_dict
         app_port_tbl = Table("APPL_DB", 'PORT_TABLE')
         xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=app_port_tbl)
-        xcvr_table_helper.is_npu_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
+        # No terminal value yet (publish path); also keeps notify_si_settings_unavailable's idempotent
+        # read off the unmocked app_port_read_tbl on the expect_unavail path.
+        xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=None)
         port_mapping = PortMapping()
         port_change_event = PortChangeEvent('Ethernet0', index, 0, PortChangeEvent.PORT_ADD)
         port_mapping.handle_port_change_event(port_change_event)
         media_settings_parser.notify_media_setting(logical_port_name, xcvr_info_dict, xcvr_table_helper, port_mapping)
         found, result = app_port_tbl.get(logical_port_name)
         result_dict = dict(result) if result else None
+        si_key = media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY
+        if expected_value is not None:
+            # Media settings are published together with the terminal SI notification.
+            expected_value = {**expected_value, si_key: media_settings_parser.SI_SETTINGS_NOTIFIED_VALUE}
+            expected_found = True
+        elif expect_unavail:
+            # Present port with no media match: publish SI_SETTINGS_UNAVAIL.
+            expected_value = {si_key: media_settings_parser.SI_SETTINGS_UNAVAIL_VALUE}
+            expected_found = True
         assert found == expected_found
         assert result_dict == expected_value
 
@@ -2389,7 +2553,8 @@ class TestXcvrdScript(object):
 
         app_port_tbl = Table("APPL_DB", 'PORT_TABLE')
         xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=app_port_tbl)
-        xcvr_table_helper.is_npu_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.is_si_settings_update_required = MagicMock(return_value=True)
+        xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=None)
 
         # Mock gearbox_line_lanes_dict to simulate gearbox configuration
         gearbox_lanes_dict = {logical_port_name: gearbox_line_lanes}
@@ -2758,24 +2923,6 @@ class TestXcvrdScript(object):
         xcvrd = DaemonXcvrd(SYSLOG_IDENTIFIER)
         xcvrd.wait_for_port_config_done('')
         assert swsscommon.Select.select.call_count == 2
-
-    def test_DaemonXcvrd_initialize_port_init_control_fields_in_port_table(self):
-        port_mapping = PortMapping()
-        xcvrd = DaemonXcvrd(SYSLOG_IDENTIFIER)
-
-        port_mapping.logical_port_list = ['Ethernet0']
-        port_mapping.get_asic_id_for_logical_port = MagicMock(return_value=0)
-        mock_xcvrd_table_helper = MagicMock()
-        mock_xcvrd_table_helper.get_state_port_tbl = MagicMock(return_value=None)
-        xcvrd.xcvr_table_helper = mock_xcvrd_table_helper
-        xcvrd.initialize_port_init_control_fields_in_port_table(port_mapping)
-
-        mock_state_db = MagicMock()
-        mock_xcvrd_table_helper.get_state_port_tbl = MagicMock(return_value=mock_state_db)
-        mock_state_db.get = MagicMock(return_value=(False, {}))
-
-        xcvrd.initialize_port_init_control_fields_in_port_table(port_mapping)
-        mock_state_db.set.call_count = 2
 
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     def test_get_pluggable_obj_dict(self, mock_platform_chassis):
@@ -6360,15 +6507,36 @@ class TestXcvrdScript(object):
         task.retry_eeprom_reading()
         assert mock_post_sfp_info.call_count == 0
 
+        # Hold not elapsed yet (fresh first_fail): keep gating, no UNAVAIL.
         task.last_retry_eeprom_time = 0
+        task.retry_eeprom_first_fail['Ethernet0'] = time.time()
         mock_post_sfp_info.return_value = SFP_EEPROM_NOT_READY
-        task.retry_eeprom_reading()
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable') as mock_unavail:
+            task.retry_eeprom_reading()
         assert 'Ethernet0' in task.retry_eeprom_set
+        mock_unavail.assert_not_called()
+        assert 'Ethernet0' not in task.si_gave_up_ports
 
+        # Hold elapsed (first_fail older than the hold): give up -> publish UNAVAIL once, mark gave-up.
+        task.last_retry_eeprom_time = 0
+        task.retry_eeprom_first_fail['Ethernet0'] = time.time() - SfpStateUpdateTask.SI_EEPROM_GIVEUP_HOLD_SECS - 1
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable') as mock_unavail:
+            task.retry_eeprom_reading()
+        assert 'Ethernet0' in task.retry_eeprom_set
+        assert 'Ethernet0' in task.si_gave_up_ports
+        mock_unavail.assert_called_once()  # gave up -> published UNAVAIL
+
+        # A later successful read upgrades (gave_up_this_run=True) and clears all bookkeeping.
         task.last_retry_eeprom_time = 0
         mock_post_sfp_info.return_value = None
-        task.retry_eeprom_reading()
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_media_setting') as mock_notify:
+            task.retry_eeprom_reading()
+        mock_notify.assert_called_once()
+        assert mock_notify.call_args.kwargs.get('protect_retained_up') is True
+        assert mock_notify.call_args.kwargs.get('gave_up_this_run') is True
         assert 'Ethernet0' not in task.retry_eeprom_set
+        assert 'Ethernet0' not in task.retry_eeprom_first_fail
+        assert 'Ethernet0' not in task.si_gave_up_ports
 
     def test_SfpStateUpdateTask_mapping_event_from_change_event(self):
         port_mapping = PortMapping()
@@ -6389,36 +6557,6 @@ class TestXcvrdScript(object):
 
         port_dict = {1, SFP_STATUS_INSERTED}
         assert task._mapping_event_from_change_event(True, port_dict) == NORMAL_EVENT
-
-    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='asic2'))
-    @patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=False))
-    @patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=True))
-    def test_SfpStateUpdateTask_is_warm_fast_reboot_for_lport(self):
-        port_mapping = PortMapping()
-        port_mapping.logical_to_asic = {'Ethernet0': 2}
-        mock_sfp_obj_dict = MagicMock()
-        stop_event = threading.Event()
-        sfp_error_event = threading.Event()
-        task = SfpStateUpdateTask(['asic2'], port_mapping, mock_sfp_obj_dict, stop_event, sfp_error_event)
-        common.is_syncd_warm_restore_complete.assert_called_once_with('asic2')
-        common.is_fast_reboot_enabled.assert_called_once_with('asic2')
-        common.is_syncd_warm_restore_complete.reset_mock()
-        common.is_fast_reboot_enabled.reset_mock()
-
-        assert task.is_warm_fast_reboot_for_lport('Ethernet0') is True
-        common.get_namespace_from_asic_id.assert_called_with(2)
-        common.is_syncd_warm_restore_complete.assert_not_called()
-        common.is_fast_reboot_enabled.assert_not_called()
-
-    def test_SfpStateUpdateTask_is_warm_fast_reboot_for_lport_invalid_asic(self):
-        port_mapping = PortMapping()
-        mock_sfp_obj_dict = MagicMock()
-        stop_event = threading.Event()
-        sfp_error_event = threading.Event()
-        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, mock_sfp_obj_dict, stop_event, sfp_error_event)
-        task.port_mapping.get_asic_id_for_logical_port = MagicMock(return_value=None)
-
-        assert task.is_warm_fast_reboot_for_lport('Ethernet0') is False
 
     @patch('time.sleep', MagicMock())
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
@@ -7092,7 +7230,6 @@ class TestXcvrdScript(object):
     def test_DaemonXcvrd_init_selects_table_helper_by_platform(self, cpo_obj_dict, expected_helper_type):
         xcvrd.platform_chassis = MagicMock()
         xcvrdaemon = DaemonXcvrd(SYSLOG_IDENTIFIER)
-        xcvrdaemon.initialize_port_init_control_fields_in_port_table = MagicMock()
         xcvrdaemon.remove_stale_transceiver_info = MagicMock()
 
         with patch('xcvrd.xcvrd.common.get_cpo_obj_dict', MagicMock(return_value=cpo_obj_dict)):
@@ -7422,6 +7559,25 @@ class TestXcvrdScript(object):
         assert mock_update_status.call_count == 1
         assert mock_del_dom.call_count == 1
         mock_sfp.remove_xcvr_api.assert_called_once()
+
+    def test_on_remove_logical_port_clears_retry_bookkeeping(self):
+        # A port removed mid-retry (maybe already given up) must drop all retry bookkeeping, else a
+        # later retry tick republishes UNAVAIL / keeps polling the gone port. (The physical SFP-removed
+        # path in task_worker clears the same three structures.)
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, MagicMock(), threading.Event(), threading.Event())
+        task.delete_port_data_from_db = MagicMock()
+
+        task.retry_eeprom_set.add('Ethernet0')
+        task.retry_eeprom_first_fail['Ethernet0'] = time.time()
+        task.si_gave_up_ports.add('Ethernet0')
+
+        task.on_remove_logical_port(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_REMOVE))
+
+        assert 'Ethernet0' not in task.retry_eeprom_set
+        assert 'Ethernet0' not in task.retry_eeprom_first_fail
+        assert 'Ethernet0' not in task.si_gave_up_ports
 
     @patch('time.sleep', MagicMock())
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())

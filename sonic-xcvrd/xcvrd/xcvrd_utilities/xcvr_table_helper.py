@@ -51,9 +51,11 @@ TRANSCEIVER_VDM_HWARN_FLAG_CLEAR_TIME = 'TRANSCEIVER_VDM_HWARN_FLAG_CLEAR_TIME'
 TRANSCEIVER_VDM_LWARN_FLAG_CLEAR_TIME = 'TRANSCEIVER_VDM_LWARN_FLAG_CLEAR_TIME'
 TRANSCEIVER_PM_TABLE = 'TRANSCEIVER_PM'
 
-NPU_SI_SETTINGS_SYNC_STATUS_KEY = 'NPU_SI_SETTINGS_SYNC_STATUS'
-NPU_SI_SETTINGS_DEFAULT_VALUE = 'NPU_SI_SETTINGS_DEFAULT'
-NPU_SI_SETTINGS_NOTIFIED_VALUE = 'NPU_SI_SETTINGS_NOTIFIED'
+# SI settings sync: counterless APPL_DB PORT_TABLE field xcvrd writes and orchagent gates admin-up on.
+SI_SETTINGS_NOTIFICATION_KEY = "si_settings_notification"
+SI_SETTINGS_NOTIFIED_VALUE = "SI_SETTINGS_NOTIFIED"   # SI settings published; OA applies serdes then admin-up
+SI_SETTINGS_UNAVAIL_VALUE = "SI_SETTINGS_UNAVAIL"     # no SI settings; OA admin-up on default serdes
+SI_SETTINGS_DEFAULT_VALUE = "SI_SETTINGS_DEFAULT"     # transceiver removed/reset; OA re-arms its gate
 
 VDM_THRESHOLD_TYPES = ['halarm', 'lalarm', 'hwarn', 'lwarn']
 
@@ -63,6 +65,7 @@ class XcvrTableHelper:
 		self.cfg_port_tbl, self.state_port_tbl, self.pm_tbl, self.firmware_info_tbl = {}, {}, {}, {}, {}, {}, {}, {}, {}
         self.state_db = {}
         self.appl_db = {}
+        self.app_port_read_tbl = {}
         self.cfg_db = {}
         self.dom_temperature_tbl = {}
         self.dom_flag_tbl = {}
@@ -103,7 +106,14 @@ class XcvrTableHelper:
             self.firmware_info_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_FIRMWARE_INFO_TABLE)
             self.state_port_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], swsscommon.STATE_PORT_TABLE_NAME)
             self.appl_db[asic_id] = daemon_base.db_connect("APPL_DB", namespace)
-            self.app_port_tbl[asic_id] = swsscommon.ProducerStateTable(self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME)
+            self.app_port_tbl[asic_id] = swsscommon.ProducerStateTable(
+                self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME
+            )
+            # Read-side handle on APPL_DB PORT_TABLE (the ProducerStateTable above is write-only);
+            # the SI guard reads si_settings_notification from here.
+            self.app_port_read_tbl[asic_id] = swsscommon.Table(
+                self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME
+            )
             self.cfg_db[asic_id] = daemon_base.db_connect("CONFIG_DB", namespace)
             self.cfg_port_tbl[asic_id] = swsscommon.Table(self.cfg_db[asic_id], swsscommon.CFG_PORT_TABLE_NAME)
             self.vdm_real_value_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_VDM_REAL_VALUE_TABLE)
@@ -320,25 +330,36 @@ class XcvrTableHelper:
 
         return state_port_table_fvs_dict[key]
 
-    def is_npu_si_settings_update_required(self, lport, port_mapping):
-        """
-        Checks if NPU SI settings update is required for a module
-        Args:
-            lport:
-                logical port name
-            port_mapping:
-                A PortMapping object
-        Returns:
-            True if NPU_SI_SETTINGS_SYNC_STATUS_KEY is
-                - not present/accessible from STATE_DB or
-                - set to NPU_SI_SETTINGS_DEFAULT_VALUE
-            False otherwise
-        """
-        npu_si_settings_sync_val = self.get_state_db_port_table_val_by_key(lport,
-                                                                            port_mapping, NPU_SI_SETTINGS_SYNC_STATUS_KEY)
+    def get_app_port_read_tbl(self, asic_id):
+        return self.app_port_read_tbl[asic_id]
 
-        # If npu_si_settings_sync_val is None, it can also mean that the key is not present in the table
-        return npu_si_settings_sync_val is None or npu_si_settings_sync_val == NPU_SI_SETTINGS_DEFAULT_VALUE
+    def get_si_settings_notification(self, lport, port_mapping):
+        """Return the current si_settings_notification value from APPL_DB PORT_TABLE for lport,
+        or None if the port/field is absent or unreadable."""
+        asic_index = port_mapping.get_asic_id_for_logical_port(lport)
+        if asic_index is None:
+            return None
+        read_tbl = self.app_port_read_tbl.get(asic_index)
+        if read_tbl is None:
+            return None
+        physical_port_list = port_mapping.logical_port_name_to_physical_port_list(lport)
+        if not physical_port_list:
+            return None
+        # Match the publishers' key (common.get_physical_port_name): ganged ports use
+        # "<lport>:1 (ganged)", others the bare <lport>. First member suffices.
+        port_name = lport if len(physical_port_list) <= 1 else "{}:1 (ganged)".format(lport)
+        found, fvs = read_tbl.get(port_name)
+        if not found:
+            return None
+        return dict(fvs).get(SI_SETTINGS_NOTIFICATION_KEY)
+
+    def is_si_settings_update_required(self, lport, port_mapping):
+        """SI publish guard: True when xcvrd should publish for lport - APPL_DB has no terminal
+        si_settings_notification yet (absent or SI_SETTINGS_DEFAULT). A terminal NOTIFIED/UNAVAIL
+        means already notified (this run or a warm-retained one), so skip - keeps warm restart
+        hitless since APPL_DB is retained across a warm reboot."""
+        val = self.get_si_settings_notification(lport, port_mapping)
+        return val is None or val == SI_SETTINGS_DEFAULT_VALUE
 
     def get_gearbox_line_lanes_dict(self):
         """
