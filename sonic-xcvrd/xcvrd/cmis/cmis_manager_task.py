@@ -10,6 +10,7 @@ try:
     import threading
     import time
     import datetime
+    import uuid
     from swsscommon import swsscommon
     from sonic_py_common import syslogger, daemon_base
     from sonic_platform_base.sonic_xcvr.api.public.c_cmis import CmisApi
@@ -60,16 +61,19 @@ class CmisManagerTask(threading.Thread):
             pports = port_mapping.get_logical_to_physical(lport)
             if pports:
                 entry["index"] = pports[0]
+            if not pports or len(pports) != 1:
+                entry['discovery_config'] = None
             self.port_dict[lport] = entry
         self.decomm_pending_dict = {}
         self.physical_presence_events = queue.SimpleQueue()
-        self._hotplug_presence = {}
-        self._remapped_pports = set()
+        self._removed_pports = set()
         self.isPortInitDone = False
         self.isPortConfigDone = False
         self.skip_cmis_mgr = skip_cmis_mgr
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
+        self._boot_id = self._read_boot_id()
+        self._startup_pports = self._get_startup_present_ports()
         self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
         # Cache of gearbox line lanes dict, refreshed once per task_worker iteration.
         self._gearbox_lanes_dict = None
@@ -110,8 +114,30 @@ class CmisManagerTask(threading.Thread):
         namespace = common.get_namespace_from_asic_id(asic_id) if asic_id >= 0 else ''
         return self.warm_restart_status.get(namespace, False)
 
+    def _read_boot_id(self):
+        try:
+            with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
+                text = f.read().strip()
+            boot = uuid.UUID(text)
+            if not boot.int or str(boot) != text:
+                raise ValueError("not a canonical nonzero boot UUID")
+            return text
+        except (OSError, ValueError) as e:
+            self.log_error("Cannot verify boot ID; disabling CMIS default adoption: {}".format(e))
+            return None
+
+    def _get_startup_present_ports(self):
+        present = set()
+        for pport, device in self.port_obj_dict.items():
+            try:
+                if device.get_presence() is True:
+                    present.add(pport)
+            except (AttributeError, NotImplementedError, OSError, RuntimeError) as e:
+                self.log_notice("Cannot verify startup presence for physical port {}: {}".format(pport, e))
+        return present
+
     def _is_reboot_restore(self, lport):
-        return (self.port_dict[lport].get('index') not in self._hotplug_presence and
+        return (self.port_dict[lport].get('index') in self._startup_pports and
                 (self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)))
 
     def _handle_physical_presence_events(self):
@@ -123,26 +149,32 @@ class CmisManagerTask(threading.Thread):
             except queue.Empty:
                 return
             if status == sfp_status_helper.SFP_STATUS_REMOVED:
-                self._hotplug_presence[pport] = False
-            elif status == sfp_status_helper.SFP_STATUS_INSERTED and self._hotplug_presence.get(pport) is False:
-                self._hotplug_presence[pport] = True
-                self._remapped_pports.discard(pport)
+                self._startup_pports.discard(pport)
+                self._removed_pports.add(pport)
                 self.decomm_pending_dict.pop(pport, None)
                 for lport, info in self.port_dict.items():
                     if info.get('index') == pport:
-                        info['replacement_pport'] = pport
-                        if info.get('api') is not None:
-                            # Recheck a managed port even if its inventory SET was coalesced.
-                            self.force_cmis_reinit(lport)
+                        info['discovery_config'] = None
+                        info['forced_tx_disabled'] = False
+                        info.pop('laser_freq', None)
+                        self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
+            elif status == sfp_status_helper.SFP_STATUS_INSERTED and pport in self._removed_pports:
+                self._removed_pports.remove(pport)
+                for lport, info in self.port_dict.items():
+                    if info.get('index') == pport:
+                        self.force_cmis_reinit(lport)
 
-    def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set):
+    def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
+        """Publish the state and invalidate any previous adoption evidence in the same Redis write."""
         status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
         if status_table is None:
             helper_logger.log_error("status_table is None while updating "
                                     "sw CMIS state for lport {}".format(lport))
             return
 
-        fvs = swsscommon.FieldValuePairs([('cmis_state', cmis_state_to_set)])
+        boot_id = self._boot_id if default_adopted and cmis_state_to_set == CMIS_STATE_READY else ''
+        fvs = swsscommon.FieldValuePairs([('cmis_state', cmis_state_to_set),
+                                          (common.CMIS_DEFAULT_ADOPTED_BOOT_ID, boot_id or '')])
         status_table.set(lport, fvs)
 
     def on_port_update_event(self, port_change_event):
@@ -178,11 +210,10 @@ class CmisManagerTask(threading.Thread):
         if port_change_event.event_type == port_change_event.PORT_SET:
             if lport not in self.port_dict:
                 self.port_dict[lport] = {"asic_id": port_change_event.asic_id, "index": owner_pport,
-                                         "forced_tx_disabled": False}
-                if owner_pport in self._remapped_pports or self._is_reboot_restore(lport):
-                    # Recreating a logical port is not evidence that the hardware changed.
-                    self.port_dict[lport]['discovery_config'] = None
+                                         "forced_tx_disabled": False, "discovery_config": None}
             if pport >= 0:
+                if self.port_dict[lport].get('index') != pport:
+                    self.port_dict[lport]['discovery_config'] = None
                 self.port_dict[lport]['index'] = pport
             if 'speed' in port_change_event.port_dict and port_change_event.port_dict['speed'] != 'N/A':
                 self.port_dict[lport]['speed'] = port_change_event.port_dict['speed']
@@ -238,7 +269,6 @@ class CmisManagerTask(threading.Thread):
                 self.port_dict[lport]['discovery_config'] = None
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
                 if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
-                    self._remapped_pports.add(self.port_dict[lport].get('index', owner_pport))
                     self.clear_decomm_pending(lport)
                     self.port_dict.pop(lport)
 
@@ -1060,7 +1090,7 @@ class CmisManagerTask(threading.Thread):
         speed = port_info.get('speed')
         subport = port_info.get('subport')
         appl = port_info.get('appl', 0)
-        is_fast_reboot = (port_info.get('index') not in self._hotplug_presence and
+        is_fast_reboot = (port_info.get('index') in self._startup_pports and
                           self.is_fast_reboot_enabled_for_lport(lport))
 
         self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
@@ -1201,7 +1231,11 @@ class CmisManagerTask(threading.Thread):
         restoring = self._is_reboot_restore(lport)
         reason = None
         if status == 'ConfigUndefined':
-            if retries or port_info.get('discovery_config', config) != config:
+            if not self._boot_id:
+                reason = "boot ID unavailable"
+            elif port_info.get('index') not in self._startup_pports:
+                reason = "module not present continuously since startup"
+            elif retries or port_info.get('discovery_config', config) != config:
                 reason = "not initial discovery of the same datapath"
             else:
                 reason = self._default_datapath_rejection(lport, restoring)
@@ -1240,7 +1274,7 @@ class CmisManagerTask(threading.Thread):
             if adopted:
                 self.log_notice("{}: keeping active CMIS default datapath".format(lport))
             self.log_notice("{}: no CMIS application update required...READY".format(lport))
-            self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
+            self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY, default_adopted=adopted)
             return False
         self.log_notice("{}: force Datapath reinit: {}".format(lport, reason))
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
@@ -1528,19 +1562,12 @@ class CmisManagerTask(threading.Thread):
         # double-check the HW presence before moving forward
         sfp = self.port_obj_dict[pport]
         present = sfp.get_presence()
-        if not present or self._hotplug_presence.get(pport) is False:
+        if present is not True:
+            self._startup_pports.discard(pport)
+        if not present or pport in self._removed_pports:
             self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
-        if info.pop('replacement_pport', None) == pport:
-            info['forced_tx_disabled'] = False
-            # A request discarded as unsupported by the old module may now be valid.
-            info.pop('laser_freq', None)
-            if present is True:
-                info.pop('discovery_config', None)
-            else:
-                info['discovery_config'] = None
-
         try:
             # Skip if XcvrApi is not supported
             api = sfp.get_xcvr_api()
@@ -1623,13 +1650,13 @@ class CmisManagerTask(threading.Thread):
 
         try:
 
-            self.log_notice("Waiting for PortConfigDone...")
-            for namespace in self.namespaces:
-                self.wait_for_port_config_done(namespace)
-
             for lport in self.port_dict.keys():
                 if self.port_dict[lport].get('index') in self.port_obj_dict:
                     self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_UNKNOWN)
+
+            self.log_notice("Waiting for PortConfigDone...")
+            for namespace in self.namespaces:
+                self.wait_for_port_config_done(namespace)
 
             self.task_worker()
         except Exception as e:

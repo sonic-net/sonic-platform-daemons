@@ -7,6 +7,19 @@
 
 Daemons for controlling platform-specific functionality in SONiC
 
+### xcvrd: CMIS startup adoption in STATE_DB
+
+`TRANSCEIVER_STATUS_SW|<logical port>` has an optional field, `cmis_default_adopted_boot_id`.
+Only `cmis_state=READY` and a marker equal to the current `/proc/sys/kernel/random/boot_id`
+identify a default datapath verified at startup. xcvrd writes these fields together. A missing,
+empty or previous-boot marker is not evidence of adoption. Consumers must still check the
+selected lanes and must not treat `ConfigUndefined` as a successful host Apply.
+
+An insertion into a previously empty cage or a module swap uses normal CMIS initialization.
+Deploy a compatible checker before or alongside xcvrd. A warm or fast downgrade to an older
+xcvrd can reinitialize adopted ports: the module still reports `ConfigUndefined`. If hitless
+rollback is required, backport and verify the change on the rollback image before rollout.
+Otherwise drain the affected links and downgrade during maintenance.
 
 # Contribution guide
 

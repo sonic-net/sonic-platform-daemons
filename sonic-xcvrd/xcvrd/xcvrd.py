@@ -1108,6 +1108,9 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         else:
             self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
 
+        # Clear retained evidence even if CMIS management is disabled in this process.
+        for lport, asic_id in port_mapping_data.logical_to_asic.items():
+            self.xcvr_table_helper.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
         self.initialize_port_init_control_fields_in_port_table(port_mapping_data)
 
         # Remove the TRANSCEIVER_INFO table if the transceiver is absent.
@@ -1140,6 +1143,11 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             # Get warm/fast reboot status for this ASIC's namespace
             namespace = common.get_namespace_from_asic_id(asic_index)
             is_warm_fast_reboot = warm_fast_reboot_status.get(namespace, False)
+
+            if is_warm_fast_reboot:
+                # The status row survives warm/fast shutdown; its adoption proof must not.
+                self.xcvr_table_helper.get_status_sw_tbl(asic_index).hdel(logical_port_name,
+                                                                          common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
 
             # Skip deleting the info tables for avoiding OA to trigger Tx disable signal
             # due to TRANSCEIVER_INFO table deletion during xcvrd shutdown/crash
