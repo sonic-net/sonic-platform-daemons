@@ -879,6 +879,10 @@ class TestCpoDomInfoUpdateTask:
         devices[2].elsfp.get_api.return_value.get_non_banked_elsfp_status_flags.assert_not_called()
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_dom_flags.assert_not_called()
         devices[2].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_not_called()
+        # The clear-on-read lane flags are read once and that snapshot gates the status codes
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_called_once()
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
+            status_flags={'fault_flag_lane1': 'els_lane1'})
         assert published[('Ethernet8', task.xcvr_table_helper.get_els_firmware_info_tbl(0))] == \
             {'active_firmware': 'els_module1'}
         assert published[('Ethernet8', task.xcvr_table_helper.get_els_dom_flag_tbl(0))] == \
@@ -887,6 +891,19 @@ class TestCpoDomInfoUpdateTask:
             {'module_state': 'els_module1', 'state_lane1': 'els_lane1'}
         assert published[('Ethernet16', task.xcvr_table_helper.get_els_status_flag_tbl(0))] == \
             {'lane_summary_fault': 'els_module1', 'fault_flag_lane1': 'els_lane1'}
+
+    def test_failed_lane_flag_read_still_publishes_the_els_status(self):
+        devices = self.make_devices()
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status_flags.return_value = None
+        task = self.make_task(devices)
+        published = self.run_collect_and_publish(task)
+
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
+            status_flags=None)
+        for port in ('Ethernet0', 'Ethernet8', 'Ethernet16'):
+            assert (port, task.xcvr_table_helper.get_els_status_tbl(0)) in published
+            assert (port, task.xcvr_table_helper.get_els_status_flag_tbl(0)) not in published
+            assert (port, task.xcvr_table_helper.get_els_dom_tbl(0)) in published
 
     def test_firmware_info_is_published_to_every_subport(self):
         task = self.make_task(self.make_devices())
@@ -929,6 +946,9 @@ class TestCpoDomInfoUpdateTask:
             task.update_port_db_diagnostics_on_link_change(device_key)
 
         published = {}
+        for call_args in task.dom_db_utils.post_diagnostic_values_from_dict_to_db.call_args_list:
+            logical_port, table, values = call_args.args
+            published[(logical_port, table)] = values
         for call_args in task.dom_db_utils.post_flag_values_from_dict_to_db.call_args_list:
             logical_port, values, flag_tables = call_args.args[:3]
             published[(logical_port, flag_tables.flag_tbl)] = values
@@ -1052,11 +1072,17 @@ class TestCpoDomInfoUpdateTask:
             devices[p].elsfp.get_api.return_value.get_non_banked_elsfp_status_flags.assert_not_called()
             devices[p].elsfp.get_api.return_value.get_banked_elsfp_dom_flags.assert_not_called()
             devices[p].elsfp.get_api.return_value.get_banked_elsfp_status_flags.assert_not_called()
+            devices[p].elsfp.get_api.return_value.get_banked_elsfp_status.assert_not_called()
+        # The lane flags read here are cleared for the next poll, so the status is
+        # published with its lane codes gated by the same snapshot
+        devices[1].elsfp.get_api.return_value.get_banked_elsfp_status.assert_called_once_with(
+            status_flags={'fault_flag_lane1': 'els_lane1'})
 
         # All of ELS1's member ports publish the module and bank snapshots;
         # the OE flag tables are untouched
         els_dom_flag_tbl = task.xcvr_table_helper.get_els_dom_flag_tbl(0)
         els_status_flag_tbl = task.xcvr_table_helper.get_els_status_flag_tbl(0)
+        els_status_tbl = task.xcvr_table_helper.get_els_status_tbl(0)
         assert published == {
             ('Ethernet0', els_dom_flag_tbl): {'temperature_alarm_high': 'els_module1', 'laser_bias_alarm_high_lane1': 'els_lane1'},
             ('Ethernet8', els_dom_flag_tbl): {'temperature_alarm_high': 'els_module1', 'laser_bias_alarm_high_lane1': 'els_lane1'},
@@ -1064,6 +1090,9 @@ class TestCpoDomInfoUpdateTask:
             ('Ethernet0', els_status_flag_tbl): {'lane_summary_fault': 'els_module1', 'fault_flag_lane1': 'els_lane1'},
             ('Ethernet8', els_status_flag_tbl): {'lane_summary_fault': 'els_module1', 'fault_flag_lane1': 'els_lane1'},
             ('Ethernet16', els_status_flag_tbl): {'lane_summary_fault': 'els_module1', 'fault_flag_lane1': 'els_lane1'},
+            ('Ethernet0', els_status_tbl): {'module_state': 'els_module1', 'state_lane1': 'els_lane1'},
+            ('Ethernet8', els_status_tbl): {'module_state': 'els_module1', 'state_lane1': 'els_lane1'},
+            ('Ethernet16', els_status_tbl): {'module_state': 'els_module1', 'state_lane1': 'els_lane1'},
         }
         for device in devices.values():
             device.oe.get_api.return_value.get_non_banked_transceiver_dom_flags.assert_not_called()
