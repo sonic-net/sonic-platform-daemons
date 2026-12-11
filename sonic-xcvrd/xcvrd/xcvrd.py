@@ -179,6 +179,7 @@ class SfpStateUpdateTask(threading.Thread):
         # because _wrapper_get_presence returns the SFP presence status
         self.sfp_error_dict = {}
         self.sfp_insert_events = {}
+        self.physical_presence_events = None
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -615,6 +616,9 @@ class SfpStateUpdateTask(threading.Thread):
                         if int(key) not in self.port_obj_dict:
                             helper_logger.log_error("Got event for port {} not owned by {}, ignored".format(key, self.name))
                             continue
+                        if self.physical_presence_events is not None and value in (
+                                sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
+                            self.physical_presence_events.put((int(key), value))
                         # SFP error event should be cached because: when a logical port is created, there is no way to
                         # detect the SFP error by platform API.
                         if value != sfp_status_helper.SFP_STATUS_INSERTED and value != sfp_status_helper.SFP_STATUS_REMOVED:
@@ -1104,6 +1108,9 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         else:
             self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
 
+        # Clear retained evidence even if CMIS management is disabled in this process.
+        for lport, asic_id in port_mapping_data.logical_to_asic.items():
+            self.xcvr_table_helper.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
         self.initialize_port_init_control_fields_in_port_table(port_mapping_data)
 
         # Remove the TRANSCEIVER_INFO table if the transceiver is absent.
@@ -1136,6 +1143,11 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             # Get warm/fast reboot status for this ASIC's namespace
             namespace = common.get_namespace_from_asic_id(asic_index)
             is_warm_fast_reboot = warm_fast_reboot_status.get(namespace, False)
+
+            if is_warm_fast_reboot:
+                # The status row survives warm/fast shutdown; its adoption proof must not.
+                self.xcvr_table_helper.get_status_sw_tbl(asic_index).hdel(logical_port_name,
+                                                                          common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
 
             # Skip deleting the info tables for avoiding OA to trigger Tx disable signal
             # due to TRANSCEIVER_INFO table deletion during xcvrd shutdown/crash
@@ -1214,6 +1226,8 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         sfp_state_update = None
         if self.sfp_obj_dict:
             sfp_state_update = SfpStateUpdateTask(self.namespaces, port_mapping_data, self.sfp_obj_dict, self.stop_event, self.sfp_error_event)
+            if cmis_manager is not None:
+                sfp_state_update.physical_presence_events = cmis_manager.physical_presence_events
             sfp_state_update.start()
             self.threads.append(sfp_state_update)
         else:
@@ -1224,6 +1238,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         if self.cpo_obj_dict:
             from .cpo.cpo_state_task import CpoStateUpdateTask
             cpo_state_update = CpoStateUpdateTask(self.namespaces, port_mapping_data, self.cpo_obj_dict, self.stop_event, self.sfp_error_event)
+            # An ELSFP change does not replace the optical engine managed by CpoManagerTask.
             cpo_state_update.start()
             self.threads.append(cpo_state_update)
 
