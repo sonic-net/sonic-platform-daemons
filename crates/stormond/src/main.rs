@@ -230,6 +230,7 @@ fn sync_to_disk_at(
     path: &Path,
     disks: &[String],
     table: &dyn TableLike,
+    has_readable_disk: bool,
 ) -> Result<Option<String>, String> {
     // Never overwrite the baseline with nothing.  The file's whole job is to
     // carry per-disk lifetime counters across restarts; a document with no
@@ -245,8 +246,14 @@ fn sync_to_disk_at(
     // A table that cannot be read writes no file: the baseline already on disk
     // is worth more than one built from nothing.  Python's `sync_fsio_rw_json`
     // reads and dumps inside one `try`, so a failed `hget` skips the dump.
-    let previous = std::fs::read_to_string(path).ok();
-    let doc = match fsio::sync_document_with_previous(disks, table, &when, previous.as_deref()) {
+    let previous;
+    let missing_counters = if has_readable_disk {
+        previous = std::fs::read_to_string(path).ok();
+        fsio::MissingCounters::RetainPrevious(previous.as_deref())
+    } else {
+        fsio::MissingCounters::CopyStateDb
+    };
+    let doc = match fsio::sync_inventory_document(disks, table, &when, missing_counters) {
         Ok(doc) => doc,
         Err(e) => {
             log::error!("Unable to sync state_db to disk: {e}");
@@ -309,6 +316,7 @@ async fn run<S: StorageSource + ?Sized>(
     cycles: &mut Cycles,
 ) -> i32 {
     let mut sync_disks = disks.to_vec();
+    let mut has_readable_disk = !disks.is_empty();
     let mut intervals = Intervals::default();
     let mut last_sync = tokio::time::Instant::now();
     let mut read = Latch::new();
@@ -330,6 +338,7 @@ async fn run<S: StorageSource + ?Sized>(
         };
         match devices {
             Ok(devices) => {
+                has_readable_disk = devices.iter().any(|device| device.available);
                 for device in &devices {
                     if !sync_disks.contains(&device.name) {
                         sync_disks.push(device.name.clone());
@@ -356,7 +365,7 @@ async fn run<S: StorageSource + ?Sized>(
         }
 
         if !sync_disks.is_empty() && sync_due(last_sync.elapsed(), intervals.poll, intervals.sync) {
-            match sync_to_disk_at(json_path, &sync_disks, table) {
+            match sync_to_disk_at(json_path, &sync_disks, table, has_readable_disk) {
                 Ok(Some(_)) => last_sync = tokio::time::Instant::now(),
                 // Not reset, so a sync that did not happen is tried again at
                 // the next poll, at the price of these two lines each poll
@@ -383,7 +392,7 @@ async fn run<S: StorageSource + ?Sized>(
     // already leaving, so there is no connection left to recover by leaving
     // again.
     if !sync_disks.is_empty() {
-        match sync_to_disk_at(json_path, &sync_disks, table) {
+        match sync_to_disk_at(json_path, &sync_disks, table, has_readable_disk) {
             Ok(Some(_)) => {}
             Ok(None) => log::warn!("Unable to sync latest and total procfs RW to disk"),
             Err(e) => log::warn!("{e}"),
@@ -492,8 +501,8 @@ async fn start<S: StorageSource + ?Sized>(
     // about to be overwritten by this cycle's own numbers.
     let json_text = Reconciler::read_json_file(json_path);
     let discovered: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-    if disks.is_empty() {
-        log::warn!("No readable storage devices; periodic sync is disabled");
+    if discovered.is_empty() {
+        log::warn!("No storage devices discovered; periodic sync is disabled");
     }
     let reconciler =
         Reconciler::load_known(&disks, &discovered, json_text.as_deref(), table.as_ref());
@@ -779,7 +788,7 @@ mod tests {
         std::fs::write(&path, "previous").unwrap();
         let t = MockTable::new();
         t.fail_reads("redis gone");
-        assert!(sync_to_disk_at(&path, &["sda".to_string()], &t)
+        assert!(sync_to_disk_at(&path, &["sda".to_string()], &t, true)
             .unwrap()
             .is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
@@ -1025,7 +1034,7 @@ mod tests {
         )
         .unwrap();
 
-        let when = sync_to_disk_at(&path, &["sda".to_string()], &t)
+        let when = sync_to_disk_at(&path, &["sda".to_string()], &t, true)
             .unwrap()
             .expect("written");
         assert_eq!(
@@ -1052,20 +1061,20 @@ mod tests {
         let path = directory.path().join("fsio.json");
         let table = MockTable::new();
         seed_sync_counters(&table);
-        assert!(sync_to_disk_at(&path, &["sda".into()], &table)
+        assert!(sync_to_disk_at(&path, &["sda".into()], &table, true)
             .unwrap()
             .is_some());
         let saved = std::fs::read(&path).unwrap();
         let stamp = table.field(FSSTATS_SYNC_KEY, "successful_sync_time");
         table.hdel("sda", "latest_fsio_reads").unwrap();
-        assert!(sync_to_disk_at(&path, &["sda".into()], &table)
+        assert!(sync_to_disk_at(&path, &["sda".into()], &table, true)
             .unwrap()
             .is_none());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         table
             .set("sda", &[("latest_fsio_reads", "not-a-counter".into())])
             .unwrap();
-        assert!(sync_to_disk_at(&path, &["sda".into()], &table)
+        assert!(sync_to_disk_at(&path, &["sda".into()], &table, true)
             .unwrap()
             .is_none());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
@@ -1115,7 +1124,7 @@ mod tests {
         seed_sync_counters(&t);
         let disks = vec!["sda".to_string()];
         let path = Path::new("/nonexistent/dir/f.json");
-        assert!(sync_to_disk_at(path, &disks, &t).unwrap().is_none());
+        assert!(sync_to_disk_at(path, &disks, &t, true).unwrap().is_none());
     }
 
     /// Syncing with no disks would write `{"successful_sync_time": ...}` and
@@ -1136,7 +1145,7 @@ mod tests {
 
         let t = MockTable::new();
         assert!(
-            sync_to_disk_at(&path, &[], &t).unwrap().is_none(),
+            sync_to_disk_at(&path, &[], &t, false).unwrap().is_none(),
             "nothing was written"
         );
 
@@ -1163,7 +1172,7 @@ mod tests {
         seed_sync_counters(&t);
         t.fail_writes("redis is gone");
 
-        let e = sync_to_disk_at(&path, &["sda".to_string()], &t)
+        let e = sync_to_disk_at(&path, &["sda".to_string()], &t, true)
             .expect_err("a table that will not take the sync time has to be reported");
         assert!(
             e.contains("sync time"),
@@ -1539,7 +1548,7 @@ mod tests {
             Duration::from_secs(150)
         ));
         assert!(
-            sync_to_disk_at(&dir.join("f.json"), &["sda".to_string()], &t)
+            sync_to_disk_at(&dir.join("f.json"), &["sda".to_string()], &t, true)
                 .unwrap()
                 .is_none()
         );
@@ -1551,7 +1560,7 @@ mod tests {
             Duration::from_secs(150)
         ));
         assert!(
-            sync_to_disk_at(&dir.join("f.json"), &["sda".to_string()], &t)
+            sync_to_disk_at(&dir.join("f.json"), &["sda".to_string()], &t, true)
                 .unwrap()
                 .is_some()
         );
@@ -2084,5 +2093,96 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved["sdb"]["total_fsio_reads"].as_str(), Some("3000"));
         assert_eq!(saved["sdb"]["latest_fsio_reads"].as_str(), Some("100"));
+    }
+
+    #[test]
+    fn unavailable_disks_only_advance_the_sync_time_after_a_successful_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("snapshot.json");
+        std::fs::write(&path, "old snapshot").unwrap();
+        let disks = ["vda".into(), "vdb".into()];
+        let table = MockTable::new();
+        let log = pmon_common::logging::capture();
+
+        table.fail_reads("redis disconnected");
+        assert!(sync_to_disk_at(&path, &disks, &table, false)
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old snapshot");
+        assert_eq!(sync_times(&table), 0);
+        assert!(log.logged(log::Level::Error, "failed to read vda"));
+
+        let table = MockTable::new();
+        let unwritable = root.path().join("missing-directory/snapshot.json");
+        assert!(sync_to_disk_at(&unwritable, &disks, &table, false)
+            .unwrap()
+            .is_none());
+        assert!(!unwritable.exists());
+        assert_eq!(sync_times(&table), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_disks_sync_state_db_fields_at_the_interval_and_on_exit() {
+        let log = pmon_common::logging::capture();
+        tokio::time::pause();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("snapshot.json");
+        let previous = serde_json::json!({"vda": {"latest_fsio_reads":"90", "latest_fsio_writes":"9",
+            "total_fsio_reads":"1000", "total_fsio_writes":"10"}});
+        std::fs::write(&path, previous.to_string()).unwrap();
+        let table = MockTable::new();
+        table.set("vda", &[("model", "virtual".into())]).unwrap();
+        let mut unavailable = disk("vda");
+        unavailable.available = false;
+        let mut source = FakePlatform {
+            devices: vec![
+                unavailable.clone(),
+                StorageDeviceInfo {
+                    name: "vdb".into(),
+                    ..unavailable
+                },
+            ],
+            fail: false,
+            calls: 0,
+        };
+        let mut cycles = Cycles::Fixed {
+            remaining: 3,
+            code: 143,
+        };
+        let config = sync_every_cycle();
+        let code = run(
+            &mut source,
+            &table,
+            Some(&config),
+            &Reconciler::default(),
+            &[],
+            &path,
+            None,
+            &mut cycles,
+        )
+        .await;
+        assert_eq!(code, 143);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for name in ["vda", "vdb"] {
+            for field in fsio::SYNC_FIELDS {
+                assert_eq!(saved[name].get(field), Some(&serde_json::Value::Null));
+            }
+        }
+        assert_eq!(
+            sync_times(&table),
+            4,
+            "three periodic syncs and one on exit"
+        );
+        assert_eq!(
+            saved["successful_sync_time"].as_str(),
+            table
+                .field(FSSTATS_SYNC_KEY, "successful_sync_time")
+                .as_deref()
+        );
+        assert!(!log
+            .lines()
+            .iter()
+            .any(|(_, line)| line.contains("Unable to sync")));
     }
 }

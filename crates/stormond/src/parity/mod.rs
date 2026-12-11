@@ -120,7 +120,12 @@ fn stormond_publishes_what_the_python_daemon_publishes() {
             let rust = rust_half(py, harness, &sc, name, polls);
             if matches!(
                 name.as_str(),
-                "fresh_start" | "statedb_baseline" | "json_baseline" | "short_intervals"
+                "fresh_start"
+                    | "statedb_baseline"
+                    | "json_baseline"
+                    | "short_intervals"
+                    | "unreadable_disks_without_counters"
+                    | "unreadable_disks_with_partial_counters"
             ) {
                 assert_eq!(
                     python_file,
