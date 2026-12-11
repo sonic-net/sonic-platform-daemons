@@ -4124,46 +4124,37 @@ class TestXcvrdScript(object):
         mock_fetch.assert_not_called()
         task.log_error.assert_not_called()
 
-    @pytest.mark.parametrize("warm_restart, fast_reboot, precoding_update_required, expected_state", [
+    @pytest.mark.parametrize("warm_restore, fast_reboot, precoding_update_required, expected_state", [
         (False, False, False, CMIS_STATE_READY),
         (False, False, True, CMIS_STATE_DP_DEINIT),
-        (True, False, True, CMIS_STATE_READY),
+        (True, False, True, CMIS_STATE_DP_DEINIT),
         (False, True, True, CMIS_STATE_READY),
+        (True, True, True, CMIS_STATE_READY),
     ])
-    def test_CmisManagerTask_dp_pre_init_check_module_precoding(self, warm_restart, fast_reboot,
+    def test_CmisManagerTask_dp_pre_init_check_module_precoding(self, warm_restore, fast_reboot,
                                                                 precoding_update_required, expected_state):
         mock_xcvr_api = MagicMock()
         mock_xcvr_api.is_coherent_module = MagicMock(return_value=False)
         port_mapping = PortMapping()
         stop_event = threading.Event()
-        task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event)
-        task.port_dict['Ethernet0'] = {'index': 1, 'asic_id': 0, 'api': mock_xcvr_api,
-                                       'appl': 1, 'host_lanes_mask': 0xff}
-        task.is_cmis_application_update_required = MagicMock(return_value=False)
-        task.is_warm_restart_for_lport = MagicMock(return_value=warm_restart)
-        task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=fast_reboot)
-        task.is_module_precoding_update_required = MagicMock(return_value=precoding_update_required)
-        task.post_port_active_apsel_to_db = MagicMock()
-        task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
+        with patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='')), \
+                patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete',
+                      MagicMock(return_value=warm_restore)), \
+                patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=fast_reboot)):
+            task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event)
+            task.port_dict['Ethernet0'] = {'index': 1, 'asic_id': 0, 'api': mock_xcvr_api,
+                                           'appl': 1, 'host_lanes_mask': 0xff}
+            task.is_cmis_application_update_required = MagicMock(return_value=False)
+            task.is_module_precoding_update_required = MagicMock(return_value=precoding_update_required)
+            task.post_port_active_apsel_to_db = MagicMock()
+            task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
 
-        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') == (expected_state == CMIS_STATE_DP_DEINIT)
+            assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') == (expected_state == CMIS_STATE_DP_DEINIT)
         task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with('Ethernet0', expected_state)
-        if warm_restart or fast_reboot:
+        if fast_reboot:
             task.is_module_precoding_update_required.assert_not_called()
-
-    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='asic1'))
-    @patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True))
-    def test_CmisManagerTask_is_warm_restart_for_lport(self):
-        port_mapping = PortMapping()
-        port_mapping.logical_to_asic = {'Ethernet0': 1}
-        stop_event = threading.Event()
-        task = CmisManagerTask(['asic1'], port_mapping, {1: MagicMock()}, stop_event)
-        common.is_syncd_warm_restore_complete.assert_called_once_with('asic1')
-        common.is_syncd_warm_restore_complete.reset_mock()
-
-        assert task.is_warm_restart_for_lport('Ethernet0') is True
-        assert task.is_warm_restart_for_lport('Ethernet999') is False
-        common.is_syncd_warm_restore_complete.assert_not_called()
+        else:
+            task.is_module_precoding_update_required.assert_called_once_with('Ethernet0')
 
     def _ap_conf_task(self, mock_xcvr_api):
         port_mapping = PortMapping()
