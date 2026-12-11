@@ -295,7 +295,7 @@ class CustomMediaSettingsParser(MediaSettingsParserBase):
 
 def load_media_settings():
     global g_dict
-    (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
+    (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs(use_tcp=False)
 
     # Support to fetch media_settings.json both from platform folder and HWSKU folder
     media_settings_file_path_platform = os.path.join(platform_path, "media_settings.json")

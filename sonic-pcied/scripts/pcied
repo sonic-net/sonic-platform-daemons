@@ -51,7 +51,7 @@ def load_platform_pcieutil():
     _platform_pcieutil = None
 
     try:
-        (platform_path, _) = device_info.get_paths_to_platform_and_hwsku_dirs()
+        platform_path = device_info.get_path_to_platform_dir(use_tcp=False)
     except (OSError, TypeError) as e:
         log.log_error(f"Unable to get device info from Platform : {type(e).__name__} : {e}")
         return _platform_pcieutil
@@ -106,7 +106,7 @@ class DaemonPcied(daemon_base.DaemonBase):
 
         # Connect to STATE_DB and create pcie device table
         try:
-            self.state_db = daemon_base.db_connect("STATE_DB")
+            self.state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
             self.device_table = swsscommon.Table(self.state_db, PCIE_DEVICE_TABLE_NAME)
             self.status_table = swsscommon.Table(self.state_db, PCIE_STATUS_TABLE_NAME)
             self.detach_info = swsscommon.Table(self.state_db, PCIE_DETACH_INFO_TABLE)
