@@ -21,7 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 futures = "0.3"
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
-prost = "0.13"
+prost = "0.14"
 pyo3 = "0.30"
 rand = "0.10"
 redis = { version = "0.32", default-features = false, features = ["aio", "tokio-comp", "connection-manager"] }
