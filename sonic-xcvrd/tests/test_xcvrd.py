@@ -2883,6 +2883,9 @@ class TestXcvrdScript(object):
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.is_alive', MagicMock(return_value=False))
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.join', MagicMock())
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.start', MagicMock())
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.is_alive', MagicMock(return_value=False))
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.join', MagicMock())
+    @patch('xcvrd.xcvrd.DomThermalInfoUpdateTask.start', MagicMock())
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.is_alive', MagicMock(return_value=False))
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.join', MagicMock())
     @patch('xcvrd.xcvrd.DomInfoUpdateTask.start', MagicMock())
@@ -2899,13 +2902,20 @@ class TestXcvrdScript(object):
         # init() is mocked out, so populate the port dicts it would normally build
         xcvrd.sfp_obj_dict = {1: MagicMock()}
         xcvrd.cpo_obj_dict = {2: MagicMock()}
+        xcvrd.dom_temperature_poll_interval = 10
         xcvrd.run()
 
         # A mix of pluggable and CPO ports must yield both sets of tasks
         names = [thread.name for thread in xcvrd.threads]
-        for expected in ('CmisManagerTask', 'DomInfoUpdateTask', 'SfpStateUpdateTask',
-                         'CpoManagerTask', 'CpoDomInfoUpdateTask', 'CpoStateUpdateTask'):
+        for expected in ('CmisManagerTask', 'DomInfoUpdateTask', 'DomThermalInfoUpdateTask', 'SfpStateUpdateTask',
+                         'CpoManagerTask', 'CpoDomInfoUpdateTask', 'CpoDomThermalInfoUpdateTask', 'CpoStateUpdateTask'):
             assert expected in names
+
+        # Each task covers only its own kind of port
+        for name, ports in (('DomInfoUpdateTask', {1}), ('SfpStateUpdateTask', {1}),
+                            ('CpoDomInfoUpdateTask', {2}), ('CpoStateUpdateTask', {2})):
+            task = next(t for t in xcvrd.threads if t.name == name)
+            assert set(task.port_obj_dict) == ports, name
 
     def test_CmisManagerTask_on_port_update_event_without_index(self):
         port_mapping = PortMapping()
@@ -3173,6 +3183,39 @@ class TestXcvrdScript(object):
         sff_manager_task.enable_high_power_class(mock_xcvr_api, lport)
         assert mock_xcvr_api.get_power_class.call_count == 5
         assert mock_xcvr_api.set_high_power_class.call_count == 1
+
+    @patch('xcvrd.xcvrd.helper_logger')
+    @patch('xcvrd.sff_mgr.PortChangeObserver')
+    @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
+    def test_SffManagerTask_skips_cpo_port_in_task_worker(self, mock_chassis, mock_observer, mock_logger):
+        mock_observer.return_value.handle_port_update_event = MagicMock(side_effect=[True, False])
+
+        mock_cpo = MagicMock()
+        mock_chassis.get_cpo = MagicMock(return_value=mock_cpo)
+        mock_chassis.get_sfp = MagicMock(return_value=None)
+
+        sff_manager_task = SffManagerTask(DEFAULT_NAMESPACE,
+                                          threading.Event(),
+                                          mock_chassis,
+                                          mock_logger)
+        sff_manager_task.port_dict['Ethernet0'] = {
+            'index': 1,
+            'type': 'CPO',
+            'subport': '0',
+            'lanes': ['1', '2', '3', '4'],
+            'host_tx_ready': 'true',
+            'admin_status': 'up',
+            'asic_id': 0
+        }
+        sff_manager_task.get_host_tx_status = MagicMock()
+        sff_manager_task.task_stopping_event.is_set = MagicMock(side_effect=[False, False, True])
+
+        sff_manager_task.task_worker()
+
+        mock_chassis.get_sfp.assert_not_called()
+        assert mock_cpo.mock_calls == []
+        mock_logger.log_error.assert_not_called()
+        sff_manager_task.get_host_tx_status.assert_not_called()
 
     @patch('xcvrd.xcvrd.helper_logger')
     @patch('xcvrd.xcvrd.platform_chassis')
@@ -4562,6 +4605,92 @@ class TestXcvrdScript(object):
         task.post_port_active_apsel_to_db(mock_xcvr_api, lport, host_lanes_mask)
         assert mock_field_value_pairs.call_count == 0
 
+    def test_CmisManagerTask_post_port_info_after_power_up_to_db(self):
+        task = CmisManagerTask(DEFAULT_NAMESPACE, PortMapping(), {1: MagicMock()}, threading.Event())
+        lport = "Ethernet0"
+        mock_xcvr_api = MagicMock()
+        int_tbl = MagicMock()
+        int_tbl.get = MagicMock(return_value=(True, [('serial', 'SN1')]))
+        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+        task.xcvr_table_helper.get_intf_tbl = MagicMock(return_value=int_tbl)
+
+        # Case: the field is not in TRANSCEIVER_INFO yet, it is added
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value={'oe_sn': 'N/A'})
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.set.call_count == 1
+        assert dict(int_tbl.set.call_args[0][1]) == {'oe_sn': 'N/A'}
+
+        # Case: the field changed since it was posted, only it is written
+        int_tbl.set.reset_mock()
+        int_tbl.get = MagicMock(return_value=(True, [('serial', 'SN1'), ('oe_sn', 'N/A')]))
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value={'oe_sn': 'TSMC-T80K86-09_x4_y27'})
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.set.call_count == 1
+        assert int_tbl.set.call_args[0][0] == lport
+        assert dict(int_tbl.set.call_args[0][1]) == {'oe_sn': 'TSMC-T80K86-09_x4_y27'}
+
+        # Case: the field is unchanged, nothing is written
+        int_tbl.set.reset_mock()
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value={'oe_sn': 'N/A'})
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.set.call_count == 0
+
+        # Case: the xcvr does not implement post power up fields, it is skipped silently
+        int_tbl.get.reset_mock()
+        task.log_error = MagicMock()
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(side_effect=NotImplementedError)
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+        task.log_error.assert_not_called()
+
+        # Case: the xcvr has no post power up fields, the table is not touched
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value={})
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+
+        # Case: the xcvr api does not have the method at all, it is skipped silently
+        task.post_port_info_after_power_up_to_db(MagicMock(spec=['get_transceiver_info']), lport)
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+        task.log_error.assert_not_called()
+
+        # Case: the xcvr fails to report the fields, a warning is logged and the table is not touched
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value=None)
+        with patch('xcvrd.cmis.cmis_manager_task.helper_logger') as mock_logger:
+            task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert mock_logger.log_warning.call_count == 1
+        assert int_tbl.get.call_count == 0
+        assert int_tbl.set.call_count == 0
+        task.log_error.assert_not_called()
+
+    def test_CmisManagerTask_post_port_info_after_power_up_to_db_error_cases(self):
+        task = CmisManagerTask(DEFAULT_NAMESPACE, PortMapping(), {1: MagicMock()}, threading.Event())
+        lport = "Ethernet0"
+        mock_xcvr_api = MagicMock()
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(return_value={'oe_sn': 'TSMC-T80K86-09_x4_y27'})
+        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+
+        # Case: table does not exist
+        task.xcvr_table_helper.get_intf_tbl = MagicMock(return_value=None)
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+
+        # Case: lport is not in the table
+        int_tbl = MagicMock()
+        int_tbl.get = MagicMock(return_value=(False, []))
+        task.xcvr_table_helper.get_intf_tbl = MagicMock(return_value=int_tbl)
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.set.call_count == 0
+
+        # Case: reading the xcvr raises, the error is logged and not propagated
+        int_tbl.get = MagicMock(return_value=(True, []))
+        task.log_error = MagicMock()
+        mock_xcvr_api.get_transceiver_info_after_power_up = MagicMock(side_effect=RuntimeError("cdb"))
+        task.post_port_info_after_power_up_to_db(mock_xcvr_api, lport)
+        assert int_tbl.set.call_count == 0
+        assert task.log_error.call_count == 1
+
     def test_CmisManagerTask_post_port_active_apsel_to_db(self):
         mock_xcvr_api = MagicMock()
         mock_xcvr_api.get_active_apsel_hostlane = MagicMock(side_effect=[
@@ -4959,8 +5088,13 @@ class TestXcvrdScript(object):
         # Case 5: DP_TXON --> DP_ACTIVATION
         task.task_stopping_event.is_set = MagicMock(side_effect=[False, False, True])
         task.post_port_active_apsel_to_db = MagicMock()
+        states_at_refresh = []
+        task.post_port_info_after_power_up_to_db = MagicMock(side_effect=lambda api, lport: states_at_refresh.append(
+            common.get_cmis_state_from_state_db(lport, task.xcvr_table_helper.get_status_sw_tbl(task.get_asic_id(lport)))))
         task.task_worker()
         assert task.post_port_active_apsel_to_db.call_count == 1
+        # The post power up info is refreshed before the port is moved to READY
+        assert states_at_refresh == [CMIS_STATE_DP_ACTIVATE]
         assert common.get_cmis_state_from_state_db('Ethernet0', task.xcvr_table_helper.get_status_sw_tbl(task.get_asic_id('Ethernet0'))) == CMIS_STATE_READY
 
         # Fail test coverage - Module Inserted state failing to reach DP_DEINIT
@@ -5302,11 +5436,16 @@ class TestXcvrdScript(object):
         task.configure_tx_output_power = MagicMock(return_value=1)
         task.configure_laser_frequency = MagicMock(return_value=1)
         task.post_port_active_apsel_to_db = MagicMock()
+        states_at_refresh = []
+        task.post_port_info_after_power_up_to_db = MagicMock(side_effect=lambda api, lport: states_at_refresh.append(
+            common.get_cmis_state_from_state_db(lport, task.xcvr_table_helper.get_status_sw_tbl(task.get_asic_id(lport)))))
 
         task.task_stopping_event.is_set = MagicMock(side_effect=[False, False, True])
         task.task_worker()
 
         assert task.post_port_active_apsel_to_db.call_count == 1
+        # The post power up info is posted before the port is moved to READY
+        assert len(states_at_refresh) == 1 and states_at_refresh[0] != CMIS_STATE_READY
         assert mock_xcvr_api.set_datapath_deinit.call_count == 1
         assert mock_xcvr_api.tx_disable_channel.call_count == 1
         assert dp_deinit_tx_disable_calls == ['set_datapath_deinit', 'tx_disable_channel']
@@ -6543,7 +6682,10 @@ class TestXcvrdScript(object):
 
     @patch('xcvrd.xcvrd.platform_chassis')
     @patch('xcvrd.xcvrd.platform_sfputil')
-    def test_wrapper_get_transceiver_info(self, mock_sfputil, mock_chassis):
+    def test_wrapper_get_transceiver_info(self, mock_sfputil, mock_chassis, monkeypatch):
+        monkeypatch.setattr(common, "platform_chassis", mock_chassis)
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
         mock_object.get_transceiver_info = MagicMock(return_value=True)
         mock_chassis.get_sfp = MagicMock(return_value=mock_object)
@@ -6554,20 +6696,25 @@ class TestXcvrdScript(object):
         assert not _wrapper_get_transceiver_info(1)
 
         mock_chassis.get_sfp = MagicMock(side_effect=NotImplementedError)
-        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=True)
-
-        assert _wrapper_get_transceiver_info(1)
-
-        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=False)
-        assert not _wrapper_get_transceiver_info(1)
+        assert _wrapper_get_transceiver_info(1) is None
+        mock_sfputil.get_transceiver_info_dict.assert_not_called()
 
         mock_chassis.get_sfp = MagicMock(side_effect=Exception)
         assert not _wrapper_get_transceiver_info(1)
 
+        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=True)
+        with patch('xcvrd.xcvrd.platform_chassis', None):
+            assert _wrapper_get_transceiver_info(1)
+
+        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=False)
+        with patch('xcvrd.xcvrd.platform_chassis', None):
+            assert not _wrapper_get_transceiver_info(1)
+
     @pytest.mark.parametrize("mock_sfp, expected", [
         (MagicMock(is_transceiver_vdm_supported=MagicMock(side_effect=NotImplementedError)), False),
         (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=False)), False),
-        (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=True)), True)
+        (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=True)), True),
+        (MagicMock(spec=['get_xcvr_api']), False)
     ])
     def test_wrapper_is_transceiver_vdm_supported(self, mock_sfp, expected):
         mock_sfp_obj_dict = {1: mock_sfp}
@@ -6682,6 +6829,8 @@ class TestXcvrdScript(object):
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     @patch('xcvrd.xcvrd_utilities.common.platform_sfputil')
     def test_wrapper_get_transceiver_firmware_info(self, mock_sfputil, mock_chassis):
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
         mock_object.get_transceiver_dom_real_value = MagicMock(return_value=True)
         mock_chassis.get_sfp = MagicMock(return_value=mock_object)
@@ -6771,6 +6920,8 @@ class TestXcvrdScript(object):
 
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     def test_wrapper_get_transceiver_pm(self, mock_chassis):
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
         mock_object.get_transceiver_pm = MagicMock(return_value=True)
         mock_chassis.get_sfp = MagicMock(return_value=mock_object)
@@ -6798,7 +6949,10 @@ class TestXcvrdScript(object):
         assert task._get_port_change_event(0) == (True, 1, None)
 
     @patch('xcvrd.xcvrd.platform_chassis')
-    def test_wrapper_get_sfp_type(self, mock_chassis):
+    def test_wrapper_get_sfp_type(self, mock_chassis, monkeypatch):
+        monkeypatch.setattr(common, "platform_chassis", mock_chassis)
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
         mock_object.sfp_type = 'QSFP'
         mock_chassis.get_sfp = MagicMock(return_value=mock_object)
@@ -6826,6 +6980,8 @@ class TestXcvrdScript(object):
 
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     def test_wrapper_is_flat_memory(self, mock_chassis):
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_api = MagicMock()
         mock_api.is_flat_memory = MagicMock(return_value=True)
         mock_object = MagicMock()
@@ -6840,6 +6996,8 @@ class TestXcvrdScript(object):
 
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     def test_wrapper_is_flat_memory_no_xcvr_api(self, mock_chassis):
+        # A pluggable port: the CPO lookup tried first finds nothing there.
+        mock_chassis.get_cpo = MagicMock(return_value=None)
         mock_object = MagicMock()
         mock_object.get_xcvr_api = MagicMock(return_value=None)
         mock_chassis.get_sfp = MagicMock(return_value=mock_object)

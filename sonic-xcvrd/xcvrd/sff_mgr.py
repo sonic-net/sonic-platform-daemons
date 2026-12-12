@@ -385,6 +385,9 @@ class SffManagerTask(threading.Thread):
                     # TRANSCEIVER_INFO table's XCVR_TYPE is not ready, meaning xcvr is not present
                     continue
 
+                if common.is_cpo_port(pport):
+                    continue
+
                 # double-check the HW presence before moving forward
                 sfp = self.platform_chassis.get_sfp(pport)
                 if not sfp.get_presence():
