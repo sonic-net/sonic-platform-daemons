@@ -383,17 +383,6 @@ impl Reconciler {
     }
 }
 
-/// The JSON file's contents, built from what is currently in STATE_DB.
-///
-/// Read back out of the table rather than from the values just computed: the
-/// file is a snapshot of what was *published*, and a file that recorded a total
-/// STATE_DB never got would move the baseline past the published figure.
-///
-/// Healthy disks advance independently. Failed disks retain their previous
-/// counters and original boot identity; an unknown baseline is marked invalid.
-/// With no fresh disk, the previous file survives unchanged. The legacy Python
-/// loader ignores additive metadata, so unknown counter fields must be null:
-/// it rejects null counters before using a baseline.
 #[cfg(test)]
 pub fn sync_document(
     disks: &[String],
@@ -403,14 +392,22 @@ pub fn sync_document(
     sync_document_in_boot(disks, table, when, &boot_id()?)
 }
 
-/// Preserve failed disks' previous baselines while persisting healthy ones.
-pub fn sync_document_with_previous(
+/// How to snapshot disks without a complete published counter row.
+#[derive(Clone, Copy)]
+pub enum MissingCounters<'a> {
+    /// A readable disk can advance while another retains its own baseline.
+    RetainPrevious(Option<&'a str>),
+    /// With no readable disk, Python snapshots each STATE_DB field verbatim.
+    CopyStateDb,
+}
+
+pub fn sync_inventory_document(
     disks: &[String],
     table: &dyn TableLike,
     when: &str,
-    previous: Option<&str>,
+    missing: MissingCounters<'_>,
 ) -> Result<String, String> {
-    compose_snapshot(disks, table, when, &boot_id()?, previous)
+    compose_snapshot(disks, table, when, &boot_id()?, missing)
 }
 
 fn snapshot_boot<'a>(document: &'a serde_json::Value, disk: &str) -> Option<&'a str> {
@@ -428,7 +425,13 @@ fn sync_document_in_boot(
     when: &str,
     current_boot: &str,
 ) -> Result<String, String> {
-    compose_snapshot(disks, table, when, current_boot, None)
+    compose_snapshot(
+        disks,
+        table,
+        when,
+        current_boot,
+        MissingCounters::RetainPrevious(None),
+    )
 }
 
 fn compose_snapshot(
@@ -436,30 +439,33 @@ fn compose_snapshot(
     table: &dyn TableLike,
     when: &str,
     current_boot: &str,
-    previous: Option<&str>,
+    missing: MissingCounters<'_>,
 ) -> Result<String, String> {
     let mut doc = serde_json::Map::new();
-    let saved: serde_json::Value = previous
-        .and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or_default();
-    let mut fresh = 0;
+    let saved: serde_json::Value = match missing {
+        MissingCounters::RetainPrevious(Some(text)) => {
+            serde_json::from_str(text).unwrap_or_default()
+        }
+        _ => serde_json::Value::Null,
+    };
+    let mut has_current_row = false;
     for disk in disks {
         let row = table
             .get(disk)
             .map_err(|e| format!("failed to read {disk}: {e}"))?
             .unwrap_or_default();
-        let counters = counters_from(|field| {
+        let value = |field: &str| {
             row.iter()
                 .find(|(key, _)| key == field)
-                .map(|(_, value)| value.clone())
-        });
+                .map(|(_, value)| value.as_str())
+        };
         let mut fields = serde_json::Map::new();
-        if counters.is_ok() {
-            fresh += 1;
+        if matches!(missing, MissingCounters::CopyStateDb)
+            || counters_from(|field| value(field).map(str::to_owned)).is_ok()
+        {
+            has_current_row = true;
             for field in SYNC_FIELDS {
-                if let Some((_, value)) = row.iter().find(|(key, _)| key == field) {
-                    fields.insert(field.into(), serde_json::Value::String(value.clone()));
-                }
+                fields.insert(field.into(), value(field).into());
             }
             fields.insert("boot_id".into(), current_boot.into());
         } else {
@@ -500,7 +506,7 @@ fn compose_snapshot(
         }
         doc.insert(disk.clone(), serde_json::Value::Object(fields));
     }
-    if fresh == 0 {
+    if !has_current_row {
         return Err("no current disk counters; preserving the existing snapshot".into());
     }
     doc.insert(
@@ -917,7 +923,14 @@ mod tests {
             "total_fsio_reads":"1000", "total_fsio_writes":"0"}})
         .to_string();
         let table = statedb(200, 2200);
-        let doc = compose_snapshot(&disks, &table, "now", "boot-new", Some(&prior)).unwrap();
+        let doc = compose_snapshot(
+            &disks,
+            &table,
+            "now",
+            "boot-new",
+            MissingCounters::RetainPrevious(Some(&prior)),
+        )
+        .unwrap();
         let saved: serde_json::Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(saved["sda"]["total_fsio_reads"], "2200");
         assert_eq!(saved["sda"]["boot_id"], "boot-new");
@@ -930,7 +943,14 @@ mod tests {
             Reconciler::load_in_boot(&disks, &disks, Some(&doc), &empty, Some("boot-old"));
         assert_eq!(old_boot.totals("sdb", 100, 0), (1020, 0));
         // Later snapshots must not assign the failed disk the latest root boot.
-        let again = compose_snapshot(&disks, &table, "later", "boot-third", Some(&doc)).unwrap();
+        let again = compose_snapshot(
+            &disks,
+            &table,
+            "later",
+            "boot-third",
+            MissingCounters::RetainPrevious(Some(&doc)),
+        )
+        .unwrap();
         let again: serde_json::Value = serde_json::from_str(&again).unwrap();
         assert_eq!(again["sdb"]["boot_id"], "boot-old");
     }
@@ -939,7 +959,14 @@ mod tests {
     fn unknown_and_legacy_disks_do_not_discard_a_healthy_baseline() {
         let disks = vec!["sda".into(), "sdb".into()];
         let table = statedb(200, 2200);
-        let doc = compose_snapshot(&disks, &table, "now", "boot", None).unwrap();
+        let doc = compose_snapshot(
+            &disks,
+            &table,
+            "now",
+            "boot",
+            MissingCounters::RetainPrevious(None),
+        )
+        .unwrap();
         let saved: serde_json::Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(saved["sdb"]["baseline_valid"], false);
         for field in SYNC_FIELDS {
@@ -951,7 +978,14 @@ mod tests {
         assert_eq!(loaded.totals("sda", 230, 0), (2230, 0));
         assert_eq!(loaded.totals("sdb", 100, 0), (100, 0));
         let legacy = serde_json::json!({"sdb": {"latest_fsio_reads":"80", "latest_fsio_writes":"0", "total_fsio_reads":"1000", "total_fsio_writes":"0"}}).to_string();
-        let doc = compose_snapshot(&disks, &table, "now", "boot", Some(&legacy)).unwrap();
+        let doc = compose_snapshot(
+            &disks,
+            &table,
+            "now",
+            "boot",
+            MissingCounters::RetainPrevious(Some(&legacy)),
+        )
+        .unwrap();
         let saved: serde_json::Value = serde_json::from_str(&doc).unwrap();
         assert!(saved["sdb"]["boot_id"].is_null());
         let loaded =

@@ -2,9 +2,11 @@
 
 FSIO baselines are selected per disk from STATE_DB, then the persisted JSON
 file, then the current kernel counters. A mixed selection is reported once at
-startup. Failed disks retain their previous baseline; unknown counters are
-written as JSON null, which both Rust and the unchanged Python loader reject.
-Healthy disks can still advance their persisted counters.
+startup. When at least one disk is readable, failed disks retain their previous
+baseline while healthy disks advance. When all discovered disks are unreadable,
+periodic and shutdown syncs copy their four FSIO fields from STATE_DB, as in
+Python. Missing fields become JSON null. A successful write replaces the old
+snapshot and updates the sync time.
 
 The boot identity added to JSON lets Rust distinguish a same-boot restart from
 a reboot. The Python loader accepts the extra metadata but does not use it.
