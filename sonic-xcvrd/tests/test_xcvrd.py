@@ -3038,6 +3038,18 @@ class TestXcvrdScript(object):
         task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
             'Ethernet0', CMIS_STATE_REMOVED)
 
+        # PORT_DEL and PORT_SET on PORT_TABLE during an error preserve sfp_status for later recovery.
+        task.on_port_update_event(status_event('Ethernet0', {'status': '5'}))
+        task.on_port_update_event(PortChangeEvent('Ethernet0', -1, 0, PortChangeEvent.PORT_DEL, {},
+                                                  db_name='STATE_DB', table_name='PORT_TABLE'))
+        assert task.port_dict['Ethernet0']['sfp_status'] == '5'
+        task.on_port_update_event(PortChangeEvent('Ethernet0', -1, 0, PortChangeEvent.PORT_SET,
+                                                  {'host_tx_ready': 'true'},
+                                                  db_name='STATE_DB', table_name='PORT_TABLE'))
+        assert task.force_cmis_reinit.call_count == 3
+        task.on_port_update_event(status_event('Ethernet0', {'status': '1'}))
+        assert task.force_cmis_reinit.call_count == 4
+
     def test_SffManagerTask_handle_port_change_event(self):
         stop_event = threading.Event()
         task = SffManagerTask(DEFAULT_NAMESPACE, stop_event, MagicMock(), helper_logger)

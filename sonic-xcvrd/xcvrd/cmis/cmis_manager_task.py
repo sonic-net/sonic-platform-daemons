@@ -20,7 +20,9 @@ try:
         CMIS_STATE_DP_INIT, CMIS_STATE_DP_TXON, CMIS_STATE_READY,
         CMIS_STATE_REMOVED, CMIS_STATE_FAILED, CMIS_TERMINAL_STATES
     )
-    from ..xcvrd_utilities.xcvr_table_helper import XcvrTableHelper, TRANSCEIVER_STATUS_SW_TABLE
+    from ..xcvrd_utilities.xcvr_table_helper import (
+        XcvrTableHelper, TRANSCEIVER_INFO_TABLE, TRANSCEIVER_STATUS_SW_TABLE
+    )
     from ..xcvrd_utilities import port_event_helper
     from ..xcvrd_utilities.port_event_helper import PortChangeObserver, DEFAULT_PORT_TBL_MAP
     from ..xcvrd_utilities import media_settings_parser
@@ -213,7 +215,8 @@ class CmisManagerTask(threading.Thread):
             # set SW_CMIS_STATE to REMOVED. Additionally, for DEL EVENTS from CONFIG_DB due to DPB,
             # remove the lport from port_dict.
             if lport in self.port_dict:
-                self.port_dict[lport].pop('sfp_status', None)
+                if port_change_event.table_name == TRANSCEIVER_INFO_TABLE:
+                    self.port_dict[lport].pop('sfp_status', None)
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
 
             if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
