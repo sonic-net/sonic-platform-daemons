@@ -330,9 +330,6 @@ class XcvrTableHelper:
 
         return state_port_table_fvs_dict[key]
 
-    def get_app_port_read_tbl(self, asic_id):
-        return self.app_port_read_tbl[asic_id]
-
     def get_si_settings_notification(self, lport, port_mapping):
         """Return the current si_settings_notification value from APPL_DB PORT_TABLE for lport,
         or None if the port/field is absent or unreadable."""

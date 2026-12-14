@@ -632,6 +632,45 @@ class TestXcvrdScript(object):
         mock_state_port_table.get = MagicMock(return_value=(True, {"test_si_key" : "test_default"}))
         assert xcvr_table_helper.get_state_db_port_table_val_by_key("Ethernet0", port_mapping, "test_si_key") == "test_default"
 
+    def test_get_si_settings_notification(self):
+        xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+        port_mapping = PortMapping()
+
+        # No asic for the port -> None
+        port_mapping.get_asic_id_for_logical_port = MagicMock(return_value=None)
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) is None
+
+        # asic present but no read table for it -> None
+        port_mapping.get_asic_id_for_logical_port = MagicMock(return_value=0)
+        xcvr_table_helper.app_port_read_tbl = {}
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) is None
+
+        # read table present but the port has no physical ports -> None
+        mock_tbl = MagicMock()
+        xcvr_table_helper.app_port_read_tbl = {0: mock_tbl}
+        port_mapping.logical_port_name_to_physical_port_list = MagicMock(return_value=[])
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) is None
+
+        # entry missing from PORT_TABLE -> None, read with the bare port key
+        port_mapping.logical_port_name_to_physical_port_list = MagicMock(return_value=[1])
+        mock_tbl.get = MagicMock(return_value=(False, []))
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) is None
+        mock_tbl.get.assert_called_with("Ethernet0")
+
+        # field set -> returns the value
+        mock_tbl.get = MagicMock(return_value=(True, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_NOTIFIED_VALUE)]))
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) == SI_SETTINGS_NOTIFIED_VALUE
+
+        # entry present but the field absent -> None
+        mock_tbl.get = MagicMock(return_value=(True, [("speed", "400000")]))
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) is None
+
+        # ganged port -> reads the "<lport>:1 (ganged)" key
+        port_mapping.logical_port_name_to_physical_port_list = MagicMock(return_value=[1, 2, 3, 4])
+        mock_tbl.get = MagicMock(return_value=(True, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_UNAVAIL_VALUE)]))
+        assert xcvr_table_helper.get_si_settings_notification("Ethernet0", port_mapping) == SI_SETTINGS_UNAVAIL_VALUE
+        mock_tbl.get.assert_called_with("Ethernet0:1 (ganged)")
+
     @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_transceiver_firmware_info', MagicMock(return_value={'active_firmware': '2.1.1',
@@ -6576,6 +6615,10 @@ class TestXcvrdScript(object):
         task.dom_db_utils.post_port_dom_thresholds_to_db.assert_called_with('Ethernet0', db_cache=None)
         task.vdm_db_utils.post_port_vdm_thresholds_to_db.assert_called_with('Ethernet0', db_cache=None)
         assert mock_update_media_setting.call_count == 1
+        # on_add_logical_port publishes the resolved SI for the current module; it must not set
+        # protect_retained_up (which would make a DPB re-create with a stale host_tx_ready publish
+        # UNAVAIL with no serdes, leaving the link up on the wrong SI).
+        assert mock_update_media_setting.call_args.kwargs.get('protect_retained_up') in (None, False)
         assert 'Ethernet0' not in task.retry_eeprom_set
 
         mock_get_presence.return_value = False

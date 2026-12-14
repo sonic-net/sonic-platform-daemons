@@ -873,9 +873,14 @@ class SfpStateUpdateTask(threading.Thread):
                 self.retry_eeprom_first_fail[port_change_event.port_name] = time.time()
             else:
                 self.post_port_thresholds_to_db(port_change_event.port_name)
-                # Logical-port (re)add is a replay, not a media change: protect_retained_up avoids bouncing
-                # a MAC retained up across a restart. A fresh port (MAC down) still gets NOTIFIED.
-                media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping, protect_retained_up=True)
+                # This path only runs for runtime events: a physical insertion, or a PORT_ADD for a logical
+                # port not yet in port_mapping (DPB / dynamic add). Both want the current module's resolved SI,
+                # so publish NOTIFIED. Warm-reboot retained-up is handled by the boot scan, not here, and a
+                # genuinely retained NOTIFIED is still short-circuited by is_si_settings_update_required, so no
+                # spurious bounce. We deliberately do not set protect_retained_up here: on a DPB re-create the
+                # old port's stale host_tx_ready=true would otherwise publish UNAVAIL (no serdes) for the new
+                # port, leaving the link up on the wrong SI.
+                media_settings_parser.notify_media_setting(port_change_event.port_name, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
         else:
             status = sfp_status_helper.SFP_STATUS_REMOVED if not status else status
         common.update_port_transceiver_status_table_sw(port_change_event.port_name, status_sw_tbl, status, error_description)
@@ -902,8 +907,14 @@ class SfpStateUpdateTask(threading.Thread):
             if rc != SFP_EEPROM_NOT_READY:
                 self.post_port_thresholds_to_db(logical_port)
 
-                # gave_up_this_run lets this upgrade a UNAVAIL we published (port up on default serdes) to
-                # NOTIFIED, while a UNAVAIL merely retained up is not bounced by a late read.
+                # The renotify here is intentional. A retained NOTIFIED is from the module that was present
+                # before the reboot - we can't assume the same transceiver, or the same SI, is plugged in now.
+                # SI settings are per-module, so until the EEPROM read succeeds we don't actually know the
+                # correct values for what's currently there. Once it does, we republish the resolved SI even
+                # if the MAC is already up; a single corrective bounce is the right trade-off against leaving
+                # the link up on the previous module's (possibly wrong) settings. Suppressing the
+                # give-up/renotify for an up port would lock in that stale SI, which is exactly the case we
+                # want to avoid.
                 media_settings_parser.notify_media_setting(
                     logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping,
                     protect_retained_up=True, gave_up_this_run=logical_port in self.si_gave_up_ports)
