@@ -65,7 +65,7 @@ class CmisManagerTask(threading.Thread):
                 entry['discovery_config'] = None
             self.port_dict[lport] = entry
         self.decomm_pending_dict = {}
-        self.physical_presence_events = queue.SimpleQueue()
+        self._physical_presence_events = queue.SimpleQueue()
         self._removed_pports = set()
         self.isPortInitDone = False
         self.isPortConfigDone = False
@@ -73,6 +73,7 @@ class CmisManagerTask(threading.Thread):
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self._boot_id = self._read_boot_id()
+        self._startup_pports_lock = threading.Lock()
         self._startup_pports = self._get_startup_present_ports()
         self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
         # Cache of gearbox line lanes dict, refreshed once per task_worker iteration.
@@ -137,19 +138,30 @@ class CmisManagerTask(threading.Thread):
         return present
 
     def _is_reboot_restore(self, lport):
-        return (self.port_dict[lport].get('index') in self._startup_pports and
+        return (self._has_startup_module(self.port_dict[lport].get('index')) and
                 (self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)))
+
+    def _has_startup_module(self, pport):
+        with self._startup_pports_lock:
+            return pport in self._startup_pports
+
+    def on_physical_presence_event(self, pport, status):
+        """Record a hardware presence event from the SFP task before the CMIS worker handles it."""
+        with self._startup_pports_lock:
+            if status == sfp_status_helper.SFP_STATUS_REMOVED:
+                # Only the startup lifetime is eligible; insertion never restores membership.
+                self._startup_pports.discard(pport)
+            self._physical_presence_events.put((pport, status))
 
     def _handle_physical_presence_events(self):
         # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.
         # Only the owning platform event task can establish a new module lifetime.
         while True:
             try:
-                pport, status = self.physical_presence_events.get_nowait()
+                pport, status = self._physical_presence_events.get_nowait()
             except queue.Empty:
                 return
             if status == sfp_status_helper.SFP_STATUS_REMOVED:
-                self._startup_pports.discard(pport)
                 self._removed_pports.add(pport)
                 self.decomm_pending_dict.pop(pport, None)
                 for lport, info in self.port_dict.items():
@@ -165,17 +177,30 @@ class CmisManagerTask(threading.Thread):
                         self.force_cmis_reinit(lport)
 
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
-        """Publish the state and invalidate any previous adoption evidence in the same Redis write."""
+        """Publish the state and its adoption evidence together. Return whether the state was written."""
         status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
         if status_table is None:
             helper_logger.log_error("status_table is None while updating "
                                     "sw CMIS state for lport {}".format(lport))
-            return
+            return False
 
-        boot_id = self._boot_id if default_adopted and cmis_state_to_set == CMIS_STATE_READY else ''
+        publish_adoption = default_adopted and cmis_state_to_set == CMIS_STATE_READY
+        boot_id = self._boot_id if publish_adoption else ''
         fvs = swsscommon.FieldValuePairs([('cmis_state', cmis_state_to_set),
                                           (common.CMIS_DEFAULT_ADOPTED_BOOT_ID, boot_id or '')])
+        if publish_adoption:
+            pport = self.port_dict[lport].get('index')
+            # A removal during the preceding hardware reads or inventory refresh
+            # must be ordered with the proof write, not just the eligibility check.
+            with self._startup_pports_lock:
+                if boot_id and pport in self._startup_pports:
+                    status_table.set(lport, fvs)
+                    return True
+            reason = "startup module removed" if boot_id else "boot ID unavailable"
+            self.log_notice("{}: not publishing adopted READY: {}".format(lport, reason))
+            return False
         status_table.set(lport, fvs)
+        return True
 
     def on_port_update_event(self, port_change_event):
         if port_change_event.event_type not in [port_change_event.PORT_SET, port_change_event.PORT_DEL]:
@@ -1090,7 +1115,7 @@ class CmisManagerTask(threading.Thread):
         speed = port_info.get('speed')
         subport = port_info.get('subport')
         appl = port_info.get('appl', 0)
-        is_fast_reboot = (port_info.get('index') in self._startup_pports and
+        is_fast_reboot = (self._has_startup_module(port_info.get('index')) and
                           self.is_fast_reboot_enabled_for_lport(lport))
 
         self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
@@ -1233,7 +1258,7 @@ class CmisManagerTask(threading.Thread):
         if status == 'ConfigUndefined':
             if not self._boot_id:
                 reason = "boot ID unavailable"
-            elif port_info.get('index') not in self._startup_pports:
+            elif not self._has_startup_module(port_info.get('index')):
                 reason = "module not present continuously since startup"
             elif retries or port_info.get('discovery_config', config) != config:
                 reason = "not initial discovery of the same datapath"
@@ -1261,7 +1286,7 @@ class CmisManagerTask(threading.Thread):
             reason = "module precoding update required"
 
         adopted = status == 'ConfigUndefined' and reason is None
-        port_info['discovery_config'] = config if adopted else None
+        port_info['discovery_config'] = None
         if reason is None:
             # No application updates
             # As part of xcvrd restart, the TRANSCEIVER_INFO table is deleted and
@@ -1271,10 +1296,13 @@ class CmisManagerTask(threading.Thread):
             # the CMIS state remains unchanged during xcvrd restart
             self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
             self.post_port_info_after_power_up_to_db(api, lport)
+            if not self.update_port_transceiver_status_table_sw_cmis_state(
+                    lport, CMIS_STATE_READY, default_adopted=adopted):
+                return False
             if adopted:
+                port_info['discovery_config'] = config
                 self.log_notice("{}: keeping active CMIS default datapath".format(lport))
             self.log_notice("{}: no CMIS application update required...READY".format(lport))
-            self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY, default_adopted=adopted)
             return False
         self.log_notice("{}: force Datapath reinit: {}".format(lport, reason))
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
@@ -1563,7 +1591,8 @@ class CmisManagerTask(threading.Thread):
         sfp = self.port_obj_dict[pport]
         present = sfp.get_presence()
         if present is not True:
-            self._startup_pports.discard(pport)
+            with self._startup_pports_lock:
+                self._startup_pports.discard(pport)
         if not present or pport in self._removed_pports:
             self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
