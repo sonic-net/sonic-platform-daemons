@@ -382,9 +382,15 @@ impl BridgeCmisApi {
             let bit_start = lane as u32 * bits_per_lane;
             let off = base + (bit_start / 8) as usize;
             let shift = bit_start % 8;
-            let cur = bytes
-                .entry(off)
-                .or_insert_with(|| self.read_byte(cmis_linear(SCS0_PAGE, off)).unwrap_or(0));
+            let cur = match bytes.entry(off) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let Some(orig) = self.read_byte(cmis_linear(SCS0_PAGE, off)) else {
+                        return false;
+                    };
+                    e.insert(orig)
+                }
+            };
             *cur &= !((field_mask as u8) << shift);
             *cur |= ((val & field_mask) as u8) << shift;
         }
@@ -752,7 +758,9 @@ impl CmisApi for BridgeCmisApi {
         // c_cmis.set_datapath_deinit: read DataPathDeinit; v4+ SET the masked lane bits
         // (v3 clears). Emulator is CMIS 5.x → v4+.
         let lin = cmis_linear(SCS0_PAGE, DPDEINIT_OFFSET);
-        let mut data = self.read_byte(lin).unwrap_or(0);
+        let Some(mut data) = self.read_byte(lin) else {
+            return false;
+        };
         for lane in 0..CMIS_MAX_HOST_LANES_USIZE {
             if (host_lanes_mask >> lane) & 1 == 0 {
                 continue;
@@ -769,7 +777,9 @@ impl CmisApi for BridgeCmisApi {
     fn set_datapath_init(&self, host_lanes_mask: u32) -> bool {
         // c_cmis.set_datapath_init: v4+ CLEARS the masked DataPathDeinit lane bits.
         let lin = cmis_linear(SCS0_PAGE, DPDEINIT_OFFSET);
-        let mut data = self.read_byte(lin).unwrap_or(0);
+        let Some(mut data) = self.read_byte(lin) else {
+            return false;
+        };
         for lane in 0..CMIS_MAX_HOST_LANES_USIZE {
             if (host_lanes_mask >> lane) & 1 == 0 {
                 continue;
@@ -786,7 +796,9 @@ impl CmisApi for BridgeCmisApi {
     fn tx_disable_channel(&self, media_lanes_mask: u32, disable: bool) -> bool {
         // c_cmis.tx_disable_channel: read OutputDisableTx, set/clear masked lane bits.
         let lin = cmis_linear(SCS0_PAGE, OUTPUT_DISABLE_TX_OFFSET);
-        let mut state = self.read_byte(lin).unwrap_or(0);
+        let Some(mut state) = self.read_byte(lin) else {
+            return false;
+        };
         for i in 0..CMIS_MAX_HOST_LANES_USIZE {
             if (media_lanes_mask >> i) & 1 == 0 {
                 continue;
@@ -1647,7 +1659,7 @@ mod tests {
             ("OutputEqPostCursorTargetRx", 162, 0x10, 166),
         ] {
             for advertised in [None, Some(0), Some(0x80), Some(support)] {
-                let mut sfp = MockSfp::present();
+                let mut sfp = MockSfp::present().with_eeprom(cmis_linear(0x10, control), 0x00);
                 if let Some(value) = advertised {
                     sfp = sfp.with_eeprom(cmis_linear(0x01, advertisement), value);
                 }
@@ -1884,7 +1896,7 @@ mod tests {
     /// so a read-after-write still sees the module.
     #[test]
     fn bridge_aggregate_is_memoised_per_instance_and_dropped_on_write() {
-        let mut sfp = MockSfp::present();
+        let mut sfp = MockSfp::present().with_eeprom(cmis_linear(SCS0_PAGE, DPDEINIT_OFFSET), 0x00);
         sfp.status = json!({"module_state": "ModuleReady", "DP1State": "DataPathActivated"});
         sfp.info = json!({"type_abbrv_name": "QSFP-DD", "cmis_rev": "5.0"});
         let info_reads = sfp.info_reads.clone();
@@ -1909,7 +1921,7 @@ mod tests {
         );
 
         // a page-10h write must drop the snapshot
-        api.set_datapath_deinit(0x01);
+        assert!(api.set_datapath_deinit(0x01));
         api.get_module_state();
         api.get_cmis_rev();
         assert_eq!(
@@ -1918,5 +1930,35 @@ mod tests {
             "re-read after write"
         );
         assert_eq!(info_reads.load(Ordering::SeqCst), 2, "re-read after write");
+    }
+
+    #[test]
+    fn bridge_control_writes_abort_without_writing_when_read_fails() {
+        let sfp = MockSfp::present();
+        let writes = sfp.eeprom_writes.clone();
+        let api = BridgeCmisApi::new(Box::new(sfp));
+
+        assert!(!api.set_datapath_deinit(0x0F));
+        assert!(!api.set_datapath_init(0x0F));
+        assert!(!api.tx_disable_channel(0x0F, true));
+        assert!(!api.tx_disable_channel(0x0F, false));
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "failed register reads must never trigger EEPROM writes"
+        );
+
+        // Also verify stage_si_param aborts without writing any byte when a register read fails.
+        let sfp_si = MockSfp::present()
+            .with_eeprom(cmis_linear(DURATIONS_PAGE, SI_ADV_RX_CDR_OFFSET), 1 << 3);
+        let si_writes = sfp_si.eeprom_writes.clone();
+        let si_api = BridgeCmisApi::new(Box::new(sfp_si));
+        let sub = json!({
+            "OutputEqPreCursorTargetRx1": 3,
+        });
+        assert!(!si_api.stage_rx_si_param(OUTPUT_EQ_PRE_CURSOR_TARGET_RX, 0x01, &sub));
+        assert!(
+            si_writes.lock().unwrap().is_empty(),
+            "failed SI byte read must abort staging without writing"
+        );
     }
 }

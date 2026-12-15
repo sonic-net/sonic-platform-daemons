@@ -242,12 +242,13 @@ impl DbUtils {
 
         // Read the flag dict once per pass (a cache hit re-uses it without touching
         // the EEPROM); on a fresh read, a non-empty dict updates the metadata tables
-        // before the value row is overwritten. `None` short-circuits (nothing posted).
-        let read_and_update = |read: &Option<Value>| {
+        // before the value row is overwritten. `None` or a metadata read error
+        // short-circuits without advancing the value row or caching the sample.
+        let read_and_update = |read: &Option<Value>| -> bool {
             if let Some(Value::Object(o)) = read {
                 if !o.is_empty() {
                     let update_time = self.get_current_time();
-                    self.update_flag_metadata_tables(
+                    return self.update_flag_metadata_tables(
                         logical_port_name,
                         o,
                         &update_time,
@@ -259,6 +260,7 @@ impl DbUtils {
                     );
                 }
             }
+            true
         };
 
         let flags: Option<Value> = match db_cache {
@@ -270,7 +272,9 @@ impl DbUtils {
                     if read.is_none() {
                         return false;
                     }
-                    read_and_update(&read);
+                    if !read_and_update(&read) {
+                        return false;
+                    }
                     cache.insert(physical_port, read.clone());
                     read
                 }
@@ -280,7 +284,9 @@ impl DbUtils {
                 if read.is_none() {
                     return false;
                 }
-                read_and_update(&read);
+                if !read_and_update(&read) {
+                    return false;
+                }
                 read
             }
         };
@@ -316,7 +322,7 @@ impl DbUtils {
         flag_last_set_time_table: &dyn DbTable,
         flag_last_clear_time_table: &dyn DbTable,
         table_name_for_logging: &str,
-    ) {
+    ) -> bool {
         // Distinguish an absent row (`Ok(None)`) from a Redis read error (`Err`):
         // on a read error, defer metadata updates instead of resetting alarm counts
         // and timestamps to 0 / never.
@@ -331,14 +337,14 @@ impl DbUtils {
                     flag_last_set_time_table,
                     flag_last_clear_time_table,
                 );
-                return;
+                return true;
             }
             Ok(Some(rows)) => rows.into_iter().collect(),
             Err(e) => {
                 log::error!(
                         "Failed to read {table_name_for_logging} for {logical_port_name}: {e}; deferring flag metadata update"
                     );
-                return;
+                return false;
             }
         };
 
@@ -362,6 +368,7 @@ impl DbUtils {
                 }
             }
         }
+        true
     }
 
     /// `_initialize_metadata_tables` — clean-slate seed on the first publish: every
@@ -827,6 +834,73 @@ mod tests {
         assert_eq!(
             set_tbl.hget("Ethernet0", "temphighalarm").as_deref(),
             Some("Mon Jan 01 00:00:00 2026")
+        );
+    }
+
+    #[test]
+    fn test_post_flags_to_db_does_not_advance_baseline_on_redis_read_failure() {
+        let pm = mapping_with(&[("Ethernet0", 0)]);
+        let hal = MockHal::with_sfps(vec![MockSfp::present()]);
+
+        let flag_tbl = MockDbTable::new("TRANSCEIVER_DOM_FLAG");
+        let count_tbl = MockDbTable::new("TRANSCEIVER_DOM_FLAG_CHANGE_COUNT");
+        let set_tbl = MockDbTable::new("TRANSCEIVER_DOM_FLAG_SET_TIME");
+        let clear_tbl = MockDbTable::new("TRANSCEIVER_DOM_FLAG_CLEAR_TIME");
+
+        // Seed previous baseline: alarm was true, count 1.
+        flag_tbl.set("Ethernet0", &[("temphighalarm".into(), "True".into())]);
+        count_tbl.set("Ethernet0", &[("temphighalarm".into(), "1".into())]);
+        flag_tbl.set_fail_reads(true);
+
+        let mut cache = DbCache::new();
+        let posted = DbUtils.post_flags_to_db(
+            &AtomicBool::new(false),
+            "Ethernet0",
+            &pm,
+            &hal,
+            &flag_tbl,
+            &count_tbl,
+            &set_tbl,
+            &clear_tbl,
+            |_| Some(json!({"temphighalarm": false})),
+            |m| DbUtils.beautify_info_dict(m),
+            "TRANSCEIVER_DOM_FLAG",
+            Some(&mut cache),
+        );
+        assert!(!posted);
+        assert!(
+            cache.is_empty(),
+            "failed metadata read must not populate cache"
+        );
+
+        // Once Redis recovers, the baseline must still be "True" so the transition is counted.
+        flag_tbl.set_fail_reads(false);
+        assert_eq!(
+            flag_tbl.hget("Ethernet0", "temphighalarm").as_deref(),
+            Some("True")
+        );
+        let posted = DbUtils.post_flags_to_db(
+            &AtomicBool::new(false),
+            "Ethernet0",
+            &pm,
+            &hal,
+            &flag_tbl,
+            &count_tbl,
+            &set_tbl,
+            &clear_tbl,
+            |_| Some(json!({"temphighalarm": false})),
+            |m| DbUtils.beautify_info_dict(m),
+            "TRANSCEIVER_DOM_FLAG",
+            Some(&mut cache),
+        );
+        assert!(posted);
+        assert_eq!(
+            flag_tbl.hget("Ethernet0", "temphighalarm").as_deref(),
+            Some("False")
+        );
+        assert_eq!(
+            count_tbl.hget("Ethernet0", "temphighalarm").as_deref(),
+            Some("2")
         );
     }
 }

@@ -344,9 +344,10 @@ impl VdmDbUtils {
 
         let mut db_cache = db_cache;
 
-        // Resolve the per-family split dict: from the cache on a hit, else a fresh EEPROM
-        // read (which also runs the flag metadata update + seeds the cache), mirroring the
-        // Python cache-miss branch.
+        // Flag update: maintain the change-count/set-time/clear-time metadata for each
+        // non-empty family before the value row is overwritten below. Track any family
+        // whose metadata read failed so we do not advance its value row or cache it.
+        let mut failed_families: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let split: HashMap<String, Map<String, Value>> = if let Some(cached) = db_cache
             .as_ref()
             .and_then(|c| c.get(&physical_port).cloned())
@@ -386,13 +387,11 @@ impl VdmDbUtils {
                 }
             }
 
-            // Flag update: maintain the change-count/set-time/clear-time metadata for each
-            // non-empty family before the value row is overwritten below.
             if flag_data {
                 for t in VDM_THRESHOLD_TYPES {
                     let bucket = &split[t];
-                    if !bucket.is_empty() {
-                        self.base.update_flag_metadata_tables(
+                    if !bucket.is_empty()
+                        && !self.base.update_flag_metadata_tables(
                             logical_port_name,
                             bucket,
                             &update_time,
@@ -401,13 +400,17 @@ impl VdmDbUtils {
                             table_helper.get_vdm_flag_set_time_tbl(asic_id, t),
                             table_helper.get_vdm_flag_clear_time_tbl(asic_id, t),
                             &format!("VDM {t}"),
-                        );
+                        )
+                    {
+                        failed_families.insert(t);
                     }
                 }
             }
 
-            if let Some(cache) = db_cache.as_mut() {
-                cache.insert(physical_port, split.clone());
+            if failed_families.is_empty() {
+                if let Some(cache) = db_cache.as_mut() {
+                    cache.insert(physical_port, split.clone());
+                }
             }
             split
         };
@@ -417,6 +420,9 @@ impl VdmDbUtils {
             let bucket = split.get(t).cloned().unwrap_or_default();
             if bucket.is_empty() {
                 return;
+            }
+            if failed_families.contains(t) {
+                continue;
             }
             let mut b = bucket;
             self.base.beautify_info_dict(&mut b);

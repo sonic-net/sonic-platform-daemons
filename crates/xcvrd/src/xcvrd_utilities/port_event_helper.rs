@@ -901,6 +901,7 @@ pub fn read_port_config_change(
             "PORT".to_string(),
         )
     };
+    let mut current_mapping = port_mapping.clone();
     let mut events = Vec::new();
     for u in updates {
         let role = u
@@ -921,28 +922,36 @@ pub fn read_port_config_change(
                 let Some(new_phys) = physical_index_for_update(u) else {
                     continue;
                 };
-                if !port_mapping.is_logical_port(&u.port_name) {
-                    events.push(mk(&u.port_name, new_phys, PortChangeEventType::Add));
+                if !current_mapping.is_logical_port(&u.port_name) {
+                    let ev = mk(&u.port_name, new_phys, PortChangeEventType::Add);
+                    current_mapping.handle_port_change_event(&ev);
+                    events.push(ev);
                 } else {
-                    let current = port_mapping
+                    let current = current_mapping
                         .get_logical_to_physical(&u.port_name)
                         .and_then(|v| v.first().copied());
                     if current != Some(new_phys) {
                         if let Some(cur) = current {
-                            events.push(mk(&u.port_name, cur, PortChangeEventType::Remove));
+                            let ev = mk(&u.port_name, cur, PortChangeEventType::Remove);
+                            current_mapping.handle_port_change_event(&ev);
+                            events.push(ev);
                         }
-                        events.push(mk(&u.port_name, new_phys, PortChangeEventType::Add));
+                        let ev = mk(&u.port_name, new_phys, PortChangeEventType::Add);
+                        current_mapping.handle_port_change_event(&ev);
+                        events.push(ev);
                     }
                 }
             }
             PortOp::Del => {
-                if port_mapping.is_logical_port(&u.port_name) {
-                    let current = port_mapping
+                if current_mapping.is_logical_port(&u.port_name) {
+                    let current = current_mapping
                         .get_logical_to_physical(&u.port_name)
                         .and_then(|v| v.first().copied())
                         .or_else(|| physical_index_for_update(u))
                         .unwrap_or(0);
-                    events.push(mk(&u.port_name, current, PortChangeEventType::Remove));
+                    let ev = mk(&u.port_name, current, PortChangeEventType::Remove);
+                    current_mapping.handle_port_change_event(&ev);
+                    events.push(ev);
                 }
             }
         }
@@ -2201,5 +2210,46 @@ mod tests {
             fields: vec![("admin_status".to_string(), "up".to_string())],
         };
         assert!(read_port_config_change(&[upd], &pm, 0).is_empty());
+    }
+
+    /// A single CONFIG_DB PORT batch containing DEL + SET for the same port with the
+    /// same physical index (e.g. a dynamic port breakout) must emit REMOVE then ADD so
+    /// applying the returned events leaves the port in the PortMapping.
+    #[test]
+    fn read_port_config_change_del_then_set_same_index_in_one_batch_preserves_port() {
+        let mut pm = PortMapping::new();
+        pm.handle_port_change_event(&PortChangeEvent::new(
+            "Ethernet0".to_string(),
+            Some(1),
+            0,
+            PortChangeEventType::Add,
+            "CONFIG_DB".to_string(),
+            "PORT".to_string(),
+        ));
+
+        let updates = vec![
+            pu("Ethernet0", PortOp::Del, &[]),
+            pu("Ethernet0", PortOp::Set, &[("index", "1")]),
+            pu("Ethernet2", PortOp::Set, &[("index", "1")]),
+        ];
+        let events = read_port_config_change(&updates, &pm, 0);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].port_name, "Ethernet0");
+        assert_eq!(events[0].event_type, PortChangeEventType::Remove);
+        assert_eq!(events[0].physical_port, Some(1));
+        assert_eq!(events[1].port_name, "Ethernet0");
+        assert_eq!(events[1].event_type, PortChangeEventType::Add);
+        assert_eq!(events[1].physical_port, Some(1));
+        assert_eq!(events[2].port_name, "Ethernet2");
+        assert_eq!(events[2].event_type, PortChangeEventType::Add);
+        assert_eq!(events[2].physical_port, Some(1));
+
+        for ev in &events {
+            pm.handle_port_change_event(ev);
+        }
+        assert!(pm.is_logical_port("Ethernet0"));
+        assert!(pm.is_logical_port("Ethernet2"));
+        assert_eq!(pm.get_logical_to_physical("Ethernet0"), Some(vec![1]));
+        assert_eq!(pm.get_logical_to_physical("Ethernet2"), Some(vec![1]));
     }
 }

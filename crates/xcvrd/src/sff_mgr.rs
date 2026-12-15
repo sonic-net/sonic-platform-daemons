@@ -217,7 +217,9 @@ impl SffApi for BridgeSffApi {
             return None;
         }
         // High Power Class Enable at 00h:93 bit2 (classes 5-7) / bit3 (class 8).
-        let mut b = self.read_byte(SFF_LPMODE_HP_CTRL_OFFSET).unwrap_or(0);
+        let Some(mut b) = self.read_byte(SFF_LPMODE_HP_CTRL_OFFSET) else {
+            return Some(false);
+        };
         if enable {
             b |= SFF_HIGH_POWER_CLASS_5_7_BIT;
             if power_class >= 8 {
@@ -266,7 +268,9 @@ impl SffApi for BridgeSffApi {
         if !self.is_sff8636_module() {
             return false;
         }
-        let mut b = self.read_byte(SFF_TX_DISABLE_OFFSET).unwrap_or(0);
+        let Some(mut b) = self.read_byte(SFF_TX_DISABLE_OFFSET) else {
+            return false;
+        };
         for lane in 0..SFF_NUM_LANES {
             if media_lanes_mask & (1 << lane) != 0 {
                 if disable {
@@ -1681,6 +1685,23 @@ mod tests {
         assert!(
             api.get_lpmode_support(),
             "Power Class >1 QSFP28 must report get_lpmode_support() == true"
+        );
+    }
+
+    #[test]
+    fn bridge_sff_control_writes_abort_without_writing_when_read_fails() {
+        // SFF-8636 module (00h:0 = 0x11) with unreadable 00h:93 and 00h:86.
+        let mock = MockSfp::present().with_eeprom(SFF_ID_OFFSET, 0x11);
+        let writes = mock.eeprom_writes.clone();
+        let api = BridgeSffApi::new(Box::new(mock));
+
+        assert_eq!(api.set_high_power_class(5, true), Some(false));
+        assert_eq!(api.set_high_power_class(8, false), Some(false));
+        assert!(!api.tx_disable_channel(0x03, true));
+        assert!(!api.tx_disable_channel(0x03, false));
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "failed SFF register reads must never trigger EEPROM writes"
         );
     }
 }
