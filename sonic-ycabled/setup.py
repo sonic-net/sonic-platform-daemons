@@ -18,11 +18,14 @@ class GrpcTool(distutils.cmd.Command):
 
     def run(self):
         import grpc_tools.protoc
+        from packaging.version import Version
 
+        # A newer generator is fine: its modules then need grpcio and
+        # protobuf at least as new as the generator.
         installed_version = version('grpcio-tools')
-        if installed_version != GRPC_VERSION:
+        if Version(installed_version) < Version(GRPC_VERSION):
             raise RuntimeError(
-                'grpcio-tools {} is required; found {}'.format(
+                'grpcio-tools {} or later is required; found {}'.format(
                     GRPC_VERSION, installed_version
                 )
             )
@@ -85,7 +88,7 @@ setup(
     ],
     setup_requires=[
         'wheel',
-        'grpcio-tools=={}'.format(GRPC_VERSION)
+        'grpcio-tools>={}'.format(GRPC_VERSION)
     ],
     tests_require=[
         'pytest',
