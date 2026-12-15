@@ -7,8 +7,8 @@
 ARG BASE_IMAGE=docker-sonic-vs:latest
 FROM ${BASE_IMAGE}
 
-ARG GRPC_VERSION=1.71.0
-ARG PROTOBUF_VERSION=5.29.6
+ARG GRPC_VERSION=1.85.4
+ARG PROTOBUF_VERSION=7.35.1
 
 # pip --target keeps the pinned versions ahead of the base image's newer
 # grpcio and protobuf on sys.path, for the suite and for ycabled.

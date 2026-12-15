@@ -5,8 +5,8 @@ from importlib.metadata import PackageNotFoundError, version
 import os.path
 import sys
 
-GRPC_VERSION = '1.71.0'
-PROTOBUF_VERSION = '5.29.6'
+GRPC_VERSION = '1.85.4'
+PROTOBUF_VERSION = '7.35.1'
 
 # Without a pin, an isolated build (pip wheel, python3 -m build) fetches the
 # newest grpcio-tools, whose modules need a newer grpcio and protobuf than
