@@ -907,14 +907,14 @@ class SfpStateUpdateTask(threading.Thread):
             if rc != SFP_EEPROM_NOT_READY:
                 self.post_port_thresholds_to_db(logical_port)
 
-                # The renotify here is intentional. A retained NOTIFIED is from the module that was present
-                # before the reboot - we can't assume the same transceiver, or the same SI, is plugged in now.
-                # SI settings are per-module, so until the EEPROM read succeeds we don't actually know the
-                # correct values for what's currently there. Once it does, we republish the resolved SI even
-                # if the MAC is already up; a single corrective bounce is the right trade-off against leaving
-                # the link up on the previous module's (possibly wrong) settings. Suppressing the
-                # give-up/renotify for an up port would lock in that stale SI, which is exactly the case we
-                # want to avoid.
+                # Renotify on a successful read matters only when this run gave up on a gate-held (down)
+                # port: UNAVAIL was published to release the gate, and NOTIFIED now applies the resolved
+                # serdes - one corrective bounce from default, with the MAC already down, so no flap. A
+                # port whose MAC is up (warm-retained NOTIFIED, or a warm upgrade with no field) is NOT in
+                # si_gave_up_ports (see the give-up branch), so gave_up_this_run is False and
+                # notify_media_setting's publish-once / retained-up guards suppress the republish: a late
+                # read then matches a prompt read and does not bounce a link that is already up on the
+                # correct serdes.
                 media_settings_parser.notify_media_setting(
                     logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping,
                     protect_retained_up=True, gave_up_this_run=logical_port in self.si_gave_up_ports)
@@ -924,12 +924,19 @@ class SfpStateUpdateTask(threading.Thread):
                 self.si_gave_up_ports.discard(logical_port)
             else:
                 # Give up by elapsed time, measured from first_fail (stamped at the first failed read),
-                # not attempt count. After SI_EEPROM_GIVEUP_HOLD_SECS, publish UNAVAIL (port up on default
-                # serdes) and keep retrying. (setdefault only backstops a missing stamp.)
+                # not attempt count. After SI_EEPROM_GIVEUP_HOLD_SECS, publish UNAVAIL so orchagent stops
+                # deferring (a gate-held port comes up on default serdes) and keep retrying. Only mark the
+                # port given-up when the gate is actually holding it down (host_tx_ready != 'true'); the
+                # later successful read then republishes NOTIFIED to apply the real serdes. If the MAC is
+                # already up (warm-retained), skip that mark: a republish would flap a working link, so
+                # leave it to notify_media_setting's guards (retained NOTIFIED is kept, a no-field warm
+                # upgrade stays UNAVAIL). (setdefault only backstops a missing stamp.)
                 first_fail = self.retry_eeprom_first_fail.setdefault(logical_port, now)
                 if now - first_fail >= self.SI_EEPROM_GIVEUP_HOLD_SECS:
                     media_settings_parser.notify_si_settings_unavailable(logical_port, self.xcvr_table_helper, self.port_mapping)
-                    self.si_gave_up_ports.add(logical_port)
+                    if self.xcvr_table_helper.get_state_db_port_table_val_by_key(
+                            logical_port, self.port_mapping, 'host_tx_ready') != 'true':
+                        self.si_gave_up_ports.add(logical_port)
         # Update retry EEPROM set
         self.retry_eeprom_set -= retry_success_set
 

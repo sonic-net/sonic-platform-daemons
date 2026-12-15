@@ -556,9 +556,13 @@ def notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_ma
     orchagent stop deferring and bring the port up on default serdes."""
     if not xcvr_table_helper:
         return
-    # Idempotent: if APPL_DB already holds UNAVAIL, don't re-write it - avoids churn on the 60s
-    # EEPROM-retry give-up path and keeps warm restart hitless.
-    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) == SI_SETTINGS_UNAVAIL_VALUE:
+    # Idempotent / non-downgrading: if APPL_DB already holds a terminal value, leave it.
+    #  - UNAVAIL: avoids churn on the 60s EEPROM-retry give-up path and keeps warm restart hitless.
+    #  - NOTIFIED: a value retained across a warm reboot is the pre-reboot module's resolved SI, and the
+    #    MAC is up on it. A give-up must not downgrade that to UNAVAIL - doing so lets a later successful
+    #    read republish NOTIFIED, which bounces a port already up on the correct serdes.
+    if xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) \
+            in (SI_SETTINGS_UNAVAIL_VALUE, SI_SETTINGS_NOTIFIED_VALUE):
         return
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
     if asic_index is None:
