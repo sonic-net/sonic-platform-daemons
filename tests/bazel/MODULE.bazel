@@ -14,9 +14,9 @@ bazel_dep(name = "sonic-buildimage", version = "0.0.0", repo_name = "sonic_build
 # the same immutable archive as the original daemon test application.
 archive_override(
     module_name = "sonic-buildimage",
-    urls = ["https://github.com/securely1g/sonic-buildimage/archive/c743d7521e80fc1733e5cc0ffc24889b08f78444.tar.gz"],
-    integrity = "sha256-oOKTQ3eYGtQ147/NWxok3CX5NzeUkGp2KsIbQJbVhFs=",
-    strip_prefix = "sonic-buildimage-c743d7521e80fc1733e5cc0ffc24889b08f78444",
+    urls = ["https://github.com/bhouse-nexthop/sonic-buildimage/archive/dc352f6ad6f5ba9f260ffc01b299521f32a076d5.tar.gz"],
+    integrity = "sha256-p7blHxWFaS5HCbW42+wR4g6tnC1lPSOfI0CGqg6W54A=",
+    strip_prefix = "sonic-buildimage-dc352f6ad6f5ba9f260ffc01b299521f32a076d5",
     files = {
         "MODULE.bazel": "//:buildimage.MODULE.bazel",
         "tools/bazel/tests/BUILD.bazel": "//:wheel_helpers.BUILD.bazel",

@@ -2,8 +2,12 @@ module(name = "sonic-buildimage", version = "0.0.0")
 
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "libyang-python", version = "3.1.0.sonic.7", repo_name = "libyang_python")
+bazel_dep(name = "redis-dump-load", version = "1.1.sonic.2", repo_name = "redis_dump_load")
 bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
+bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
 bazel_dep(name = "sonic-swss-common", version = "0.0.8-2a4ddd070edb719f2e969a880a5cfff711e64e72", repo_name = "sonic_swss_common")
+bazel_dep(name = "sonic-yang-mgmt", version = "1.0.0-9ab452d22773c41783092ae3bd6c206d6c257c8d", repo_name = "sonic_yang_mgmt")
+bazel_dep(name = "sonic-yang-models", version = "1.0.1-dd732f9512a84966487951250adae8e3e5c9943e", repo_name = "sonic_yang_models")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
@@ -12,4 +16,9 @@ pip.parse(
     python_version = "3.13",
     requirements_lock = "//src/sonic-config-engine:requirements_lock.txt",
 )
-use_repo(pip, "config_engine_pip")
+pip.parse(
+    hub_name = "gnoi_generator_pip",
+    python_version = "3.13",
+    requirements_lock = "//src/sonic-py-common:generator/requirements_lock.txt",
+)
+use_repo(pip, "config_engine_pip", "gnoi_generator_pip")
