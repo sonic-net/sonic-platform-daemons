@@ -1084,7 +1084,7 @@ class CmisManagerTask(threading.Thread):
 
         # Module precoding is applied at AP_CONF whenever the datapath is initialized. If the application
         # is already active (e.g. first rollout or a JSON change), re-initialize when the module value differs.
-        # This also runs after a warm reboot, so a value changed by a warm upgrade is applied.
+        # This also runs during warm recovery, so a value changed by a warm upgrade is applied.
         # Only this check is skipped during fast reboot.
         if not need_update and \
                 not self.is_fast_reboot_enabled_for_lport(lport) and \

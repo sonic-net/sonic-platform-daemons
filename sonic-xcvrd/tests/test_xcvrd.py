@@ -4085,6 +4085,7 @@ class TestXcvrdScript(object):
         (False, False, False, CMIS_STATE_READY),
         (False, False, True, CMIS_STATE_DP_DEINIT),
         (True, False, True, CMIS_STATE_DP_DEINIT),
+        (True, False, False, CMIS_STATE_READY),
         (False, True, True, CMIS_STATE_READY),
         (True, True, True, CMIS_STATE_READY),
     ])
