@@ -2918,7 +2918,7 @@ class TestXcvrdScript(object):
             assert set(task.port_obj_dict) == ports, name
         threads = {t.name: t for t in xcvrd.threads}
         assert (threads['SfpStateUpdateTask'].cmis_presence_callback ==
-                threads['CmisManagerTask'].on_physical_presence_event)
+                threads['CmisManagerTask'].on_physical_presence_events)
         assert threads['CpoStateUpdateTask'].cmis_presence_callback is None
 
     def test_CmisManagerTask_on_port_update_event_without_index(self):
@@ -4260,7 +4260,7 @@ class TestXcvrdScript(object):
         task.xcvr_table_helper.get_status_sw_tbl.return_value = table
         del task.update_port_transceiver_status_table_sw_cmis_state  # Use real state transitions
         task.is_decommission_required = MagicMock(return_value=False)
-        task.on_physical_presence_event(1, SFP_STATUS_INSERTED)  # Platform startup inventory
+        task.on_physical_presence_events([(1, SFP_STATUS_INSERTED)])  # Platform startup inventory
         task._handle_physical_presence_events()
         prior_boot = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
         table.set(lport, [('cmis_state', CMIS_STATE_READY), ('cmis_default_adopted_boot_id', prior_boot)])
@@ -4300,7 +4300,7 @@ class TestXcvrdScript(object):
 
         def notify():
             for event in events:
-                task.on_physical_presence_event(event_port, event)
+                task.on_physical_presence_events([(event_port, event)])
 
         def notify_during_refresh(api, port):
             producer = threading.Thread(target=notify)
@@ -4441,7 +4441,7 @@ class TestXcvrdScript(object):
         if swap:
             assert not task.handle_cmis_dp_pre_init_check_state(lport)
             assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, task._boot_id)
-            task.on_physical_presence_event(1, SFP_STATUS_REMOVED)
+            task.on_physical_presence_events([(1, SFP_STATUS_REMOVED)])
             task._handle_physical_presence_events()  # No inventory DEL required
             assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
             api = copy.deepcopy(api)
@@ -4451,7 +4451,7 @@ class TestXcvrdScript(object):
         api.get_config_datapath_hostlane_status.return_value = {'ConfigStatusLane{}'.format(i): status for i in range(5, 9)}
         if host_tx == 'false':
             api.get_datapath_tx_turnoff_duration.return_value = 500
-        task.on_physical_presence_event(1, SFP_STATUS_INSERTED)
+        task.on_physical_presence_events([(1, SFP_STATUS_INSERTED)])
         task.on_port_update_event(PortChangeEvent(lport, -1, 0, PortChangeEvent.PORT_SET, {}, 'STATE_DB', 'TRANSCEIVER_INFO'))
         task._handle_physical_presence_events()
         task.process_single_lport(lport, info)
@@ -4508,7 +4508,8 @@ class TestXcvrdScript(object):
         api.tx_disable_channel.assert_not_called()
 
     @pytest.mark.parametrize("side, values, field", [
-        ('Rx', {'RxOutputStatus5': True, 'RxOutputStatus6': False}, 'RxOutputStatus6'),
+        ('Rx', {'RxOutputStatus5': False}, 'RxOutputStatus6'),
+        ('Tx', {'TxOutputStatus3': True, 'TxOutputStatus4': False}, 'TxOutputStatus4'),
         ('Tx', {'TxOutputStatus3': 'true', 'TxOutputStatus4': True}, 'TxOutputStatus3'),
         ('Tx', {'TxOutputStatus3': True}, 'TxOutputStatus4'),
         ('Rx', None, 'RxOutputStatus5'),
@@ -4531,8 +4532,12 @@ class TestXcvrdScript(object):
         task, api, _ = default_datapath
         task.port_dict['Ethernet0']['media_lanes_mask'] = 0x0c
         api.get_tx_output_status.return_value = {'TxOutputStatus3': True, 'TxOutputStatus4': True}
+        # A silent peer can squelch every host Rx lane while local Tx is valid.
+        api.get_rx_output_status.return_value = {'RxOutputStatus{}'.format(i): False for i in range(5, 9)}
         assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
-        api.get_rx_output_status.return_value['RxOutputStatus5'] = False
+        task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+            'Ethernet0', CMIS_STATE_READY, default_adopted=True)
+        api.get_tx_output_status.return_value['TxOutputStatus3'] = False
         assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
         api.get_rx_output_status.assert_called_once()
         api.get_tx_output_status.assert_called_once()
@@ -6903,7 +6908,7 @@ class TestXcvrdScript(object):
         # Test state machine: handle SFP remove event
         task.cmis_presence_callback = MagicMock()
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with(1, SFP_STATUS_REMOVED)
+        task.cmis_presence_callback.assert_called_once_with([(1, SFP_STATUS_REMOVED)])
         assert mock_update_status.call_count == 1
         assert mock_del_dom.call_count == 1
 
@@ -6914,7 +6919,7 @@ class TestXcvrdScript(object):
         mock_del_dom.reset_mock()
         # Test state machine: handle SFP error event
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with(1, SFP_STATUS_REMOVED)
+        task.cmis_presence_callback.assert_called_once_with([(1, SFP_STATUS_REMOVED)])
         assert mock_update_status.call_count == 1
         assert mock_del_dom.call_count == 1
 
@@ -7858,7 +7863,7 @@ class TestXcvrdScript(object):
         mock_change_event.return_value = (True, {str(OWNED_PORT): SFP_STATUS_INSERTED, str(FOREIGN_PORT): SFP_STATUS_INSERTED}, {})
         stop_event.is_set = MagicMock(side_effect=[False, True])
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with(OWNED_PORT, SFP_STATUS_INSERTED)
+        task.cmis_presence_callback.assert_called_once_with([(OWNED_PORT, SFP_STATUS_INSERTED)])
         mock_update_status.assert_called_once()
         assert mock_update_status.call_args[0][0] == 'Ethernet0'
         mock_post_sfp_info.assert_called_once()
@@ -7877,7 +7882,46 @@ class TestXcvrdScript(object):
         mock_post_sfp_info.assert_not_called()
         mock_get_port_device.assert_not_called()
         mock_device.remove_xcvr_api.assert_not_called()
-        task.cmis_presence_callback.assert_called_once_with(OWNED_PORT, SFP_STATUS_INSERTED)
+        task.cmis_presence_callback.assert_called_once_with([(OWNED_PORT, SFP_STATUS_INSERTED)])
+
+    @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
+    @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())
+    @patch('xcvrd.xcvrd_utilities.common.get_port_device')
+    def test_SfpStateUpdateTask_batch_removals_before_io(self, get_device):
+        mapping = PortMapping()
+        devices = {1: MagicMock(), 2: MagicMock()}
+        for pport, lport in ((1, 'Ethernet0'), (2, 'Ethernet8')):
+            mapping.handle_port_change_event(PortChangeEvent(lport, pport, 0, PortChangeEvent.PORT_ADD))
+            devices[pport].get_presence.return_value = True
+        stop = threading.Event()
+        cmis = CmisManagerTask(DEFAULT_NAMESPACE, mapping, devices, stop)
+        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        cmis.xcvr_table_helper.get_status_sw_tbl = MagicMock(return_value=table)
+        cmis.update_port_transceiver_status_table_sw_cmis_state('Ethernet8', CMIS_STATE_DP_PRE_INIT_CHECK)
+        sfp = SfpStateUpdateTask(DEFAULT_NAMESPACE, mapping, devices, stop, threading.Event())
+        sfp.cmis_presence_callback = cmis.on_physical_presence_events
+        sfp.init = MagicMock()
+        sfp.delete_port_data_from_db = MagicMock()
+        get_device.side_effect = devices.get
+
+        def get_batch(timeout):
+            stop.set()
+            return True, {'1': SFP_STATUS_REMOVED, '2': SFP_STATUS_REMOVED}, {}
+
+        def finish_second_adoption():
+            # CMIS finished validating the second cage before the SFP batch arrived.
+            cmis.update_port_transceiver_status_table_sw_cmis_state('Ethernet8', CMIS_STATE_READY, default_adopted=True)
+
+        sfp._get_port_change_event = get_batch
+        devices[1].remove_xcvr_api.side_effect = finish_second_adoption
+        sfp.task_worker(stop, sfp.sfp_error_event)
+        devices[1].remove_xcvr_api.assert_called_once()
+        assert common.get_cmis_state_from_state_db('Ethernet8', table) == CMIS_STATE_DP_PRE_INIT_CHECK
+        assert table.hget('Ethernet8', 'cmis_default_adopted_boot_id') == (True, '')
+        cmis._handle_physical_presence_events()
+        for lport in ('Ethernet0', 'Ethernet8'):
+            assert common.get_cmis_state_from_state_db(lport, table) == CMIS_STATE_REMOVED
+            assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
 
     def make_mixed_ownership_task(self):
         """A task owning physical port 1 (Ethernet0), with a foreign port 2 (Ethernet8) also in the mapping."""

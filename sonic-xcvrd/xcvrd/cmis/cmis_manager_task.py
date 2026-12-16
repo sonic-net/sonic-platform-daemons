@@ -145,13 +145,14 @@ class CmisManagerTask(threading.Thread):
         with self._startup_pports_lock:
             return pport in self._startup_pports
 
-    def on_physical_presence_event(self, pport, status):
-        """Record a hardware presence event from the SFP task before the CMIS worker handles it."""
+    def on_physical_presence_events(self, events):
+        """Record one SFP event batch under the same lock used to publish adopted READY."""
         with self._startup_pports_lock:
-            if status == sfp_status_helper.SFP_STATUS_REMOVED:
-                # Only the startup lifetime is eligible; insertion never restores membership.
-                self._startup_pports.discard(pport)
-            self._physical_presence_events.put((pport, status))
+            for pport, status in events:
+                if status == sfp_status_helper.SFP_STATUS_REMOVED:
+                    # Only the startup lifetime is eligible; insertion never restores membership.
+                    self._startup_pports.discard(pport)
+                self._physical_presence_events.put((pport, status))
 
     def _handle_physical_presence_events(self):
         # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.
@@ -712,8 +713,8 @@ class CmisManagerTask(threading.Thread):
                 if eeprom.read_raw(offset, count, return_raw=True) != expected:
                     return "{} controls do not match the desired datapath".format(field)
 
-            # Use signal validity as positive evidence only on first cold discovery.
-            # Peer loss or squelch must not tear down an adopted or preserved datapath.
+            # A silent peer can squelch host Rx. Require readable status on both
+            # sides, but only muted media Tx rules out adoption at cold discovery.
             if 'discovery_config' not in port:
                 for side, lanes, read in (('Rx', mask, api.get_rx_output_status),
                                           ('Tx', port['media_lanes_mask'], api.get_tx_output_status)):
@@ -726,7 +727,7 @@ class CmisManagerTask(threading.Thread):
                             value = outputs.get(key) if isinstance(outputs, dict) else None
                             if not isinstance(value, bool):
                                 return "{} readback unavailable or malformed".format(key)
-                            if not value and not restoring:
+                            if side == 'Tx' and not value and not restoring:
                                 return "{} muted or invalid at cold discovery".format(key)
             return None
         except (AttributeError, KeyError, NotImplementedError, OSError, TypeError, ValueError) as e:

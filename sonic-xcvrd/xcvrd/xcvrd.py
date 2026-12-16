@@ -343,6 +343,19 @@ class SfpStateUpdateTask(threading.Thread):
         """Return whether this task is responsible for physical_port"""
         return physical_port in self.port_obj_dict
 
+    def _notify_cmis_presence(self, port_dict):
+        if self.cmis_presence_callback is None:
+            return
+
+        events = []
+        for key, status in port_dict.items():
+            pport = int(key)
+            if self._is_owned_physical_port(pport) and status in (
+                    sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
+                events.append((pport, status))
+        if events:
+            self.cmis_presence_callback(events)
+
     def _owns_all_physical_ports(self, logical_port_name, physical_port_list):
         """Return whether this task is responsible for every physical port in physical_port_list"""
         physical_port_ownership = {physical_port: self._is_owned_physical_port(physical_port) for physical_port in physical_port_list}
@@ -610,15 +623,14 @@ class SfpStateUpdateTask(threading.Thread):
                     #   1. the state has been normal before got the event
                     #   2. the state was init and transition to normal after got the event.
                     #      this is for the vendors who don't implement "system_not_ready/system_becom_ready" logic
+                    # Per-port I/O can block while CMIS is verifying a later cage in the same batch.
+                    self._notify_cmis_presence(port_dict)
                     logical_port_dict = {}
                     for key, value in port_dict.items():
                         # Validate that this event belongs to the set of ports this task is responsible for.
-                        if int(key) not in self.port_obj_dict:
+                        if not self._is_owned_physical_port(int(key)):
                             helper_logger.log_error("Got event for port {} not owned by {}, ignored".format(key, self.name))
                             continue
-                        if self.cmis_presence_callback is not None and value in (
-                                sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
-                            self.cmis_presence_callback(int(key), value)
                         # SFP error event should be cached because: when a logical port is created, there is no way to
                         # detect the SFP error by platform API.
                         if value != sfp_status_helper.SFP_STATUS_INSERTED and value != sfp_status_helper.SFP_STATUS_REMOVED:
@@ -1227,7 +1239,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         if self.sfp_obj_dict:
             sfp_state_update = SfpStateUpdateTask(self.namespaces, port_mapping_data, self.sfp_obj_dict, self.stop_event, self.sfp_error_event)
             if cmis_manager is not None:
-                sfp_state_update.cmis_presence_callback = cmis_manager.on_physical_presence_event
+                sfp_state_update.cmis_presence_callback = cmis_manager.on_physical_presence_events
             sfp_state_update.start()
             self.threads.append(sfp_state_update)
         else:
