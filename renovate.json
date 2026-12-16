@@ -15,6 +15,7 @@
       "description": "ycabled's gRPC generator moves by hand. Its generated modules need grpcio and protobuf at least as new as the generator, so the sonic-buildimage images that run them move first; then setup.py's GRPC_VERSION and PROTOBUF_VERSION, the codegen constraints and this pin move together. Renovate would move this pin alone, and the codegen lock would not resolve against the constraints",
       "matchFileNames": ["bazel/requirements-codegen.in"],
       "matchPackageNames": ["grpcio-tools"],
+      "minimumReleaseAge": "7 days",
       "enabled": false
     }
   ]
