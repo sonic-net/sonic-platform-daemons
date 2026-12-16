@@ -6448,8 +6448,9 @@ class TestXcvrdScript(object):
         task.xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=mock_table)
         task.xcvr_table_helper.get_status_tbl = MagicMock(return_value=mock_table)
         task.xcvr_table_helper.get_firmware_info_tbl = MagicMock(return_value=mock_table)
-        # MAC up (warm-retained): gate is not holding this port.
+        # MAC up (warm-retained NOTIFIED): gate is not holding this port, and it is not re-armed.
         task.xcvr_table_helper.get_state_db_port_table_val_by_key = MagicMock(return_value='true')
+        task.xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=SI_SETTINGS_NOTIFIED_VALUE)
 
         task.retry_eeprom_set.add('Ethernet0')
 
@@ -6470,6 +6471,51 @@ class TestXcvrdScript(object):
         mock_notify.assert_called_once()
         assert mock_notify.call_args.kwargs.get('protect_retained_up') is True
         assert mock_notify.call_args.kwargs.get('gave_up_this_run') is False
+
+    @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
+    @patch('xcvrd.xcvrd.SfpStateUpdateTask.post_port_info_to_db')
+    @patch('xcvrd.xcvrd.XcvrTableHelper.get_cfg_port_tbl', MagicMock())
+    def test_SfpStateUpdateTask_retry_eeprom_giveup_rearmed_marked(self, mock_post_sfp_info):
+        # Hot swap: module A removed (APPL_DB re-armed to DEFAULT), module B inserted. orchagent keeps
+        # the port admin-up, so host_tx_ready stays 'true', but B needs its own SI. If B is unreadable
+        # past the hold, give-up must still mark the port (rearmed), so the later good read republishes
+        # NOTIFIED with B's serdes instead of leaving it on A's retained serdes.
+        mock_table = MagicMock()
+        mock_table.get = MagicMock(return_value=(False, None))
+
+        port_mapping = PortMapping()
+        mock_sfp_obj_dict = MagicMock()
+        stop_event = threading.Event()
+        sfp_error_event = threading.Event()
+        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, mock_sfp_obj_dict, stop_event, sfp_error_event)
+        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+        task.xcvr_table_helper.get_intf_tbl = MagicMock(return_value=mock_table)
+        task.xcvr_table_helper.get_dom_threshold_tbl = MagicMock(return_value=mock_table)
+        task.xcvr_table_helper.get_app_port_tbl = MagicMock(return_value=mock_table)
+        task.xcvr_table_helper.get_status_tbl = MagicMock(return_value=mock_table)
+        task.xcvr_table_helper.get_firmware_info_tbl = MagicMock(return_value=mock_table)
+        # Port admin-up (host_tx_ready 'true') but gate re-armed (APPL_DB DEFAULT) by the removal.
+        task.xcvr_table_helper.get_state_db_port_table_val_by_key = MagicMock(return_value='true')
+        task.xcvr_table_helper.get_si_settings_notification = MagicMock(return_value=SI_SETTINGS_DEFAULT_VALUE)
+
+        task.retry_eeprom_set.add('Ethernet0')
+
+        # Hold elapsed, B still unreadable: give up -> publish UNAVAIL AND mark gave-up (rearmed).
+        task.last_retry_eeprom_time = 0
+        task.retry_eeprom_first_fail['Ethernet0'] = time.time() - SfpStateUpdateTask.SI_EEPROM_GIVEUP_HOLD_SECS - 1
+        mock_post_sfp_info.return_value = SFP_EEPROM_NOT_READY
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable') as mock_unavail:
+            task.retry_eeprom_reading()
+        mock_unavail.assert_called_once()
+        assert 'Ethernet0' in task.si_gave_up_ports
+
+        # Later successful read of B: republish NOTIFIED with gave_up_this_run=True (new serdes applied).
+        task.last_retry_eeprom_time = 0
+        mock_post_sfp_info.return_value = None
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_media_setting') as mock_notify:
+            task.retry_eeprom_reading()
+        mock_notify.assert_called_once()
+        assert mock_notify.call_args.kwargs.get('gave_up_this_run') is True
 
     def test_SfpStateUpdateTask_mapping_event_from_change_event(self):
         port_mapping = PortMapping()
