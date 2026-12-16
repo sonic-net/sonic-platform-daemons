@@ -20,7 +20,7 @@ class XCVRDUtils:
             if not api:
                 return True
             return api.is_flat_memory()
-        except (KeyError, NotImplementedError):
+        except (KeyError, NotImplementedError, ValueError):
             self.logger.log_error(f"Failed to check flat memory for port {physical_port}")
             return True
 
