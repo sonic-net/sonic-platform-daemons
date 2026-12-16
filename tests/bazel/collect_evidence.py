@@ -10,7 +10,7 @@ import zipfile
 
 
 PROJECTS = ("chassisd", "ledd", "pcied", "psud", "syseepromd", "thermalctld", "xcvrd",
-            "ycabled", "sensormond", "stormond", "bmcctld")
+            "ycabled", "sensormond", "stormond", "bmcctld", "provisiond")
 
 
 def bazel(directory, root):
