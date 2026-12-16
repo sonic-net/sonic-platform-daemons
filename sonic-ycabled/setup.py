@@ -1,12 +1,20 @@
 from setuptools import setup, find_packages
 from setuptools.command.build_py import build_py as _build_py
 import distutils.command
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import os.path
 import sys
 
 GRPC_VERSION = '1.71.0'
 PROTOBUF_VERSION = '5.29.6'
+
+# Without a pin, an isolated build (pip wheel, python3 -m build) fetches the
+# newest grpcio-tools, whose modules need a newer grpcio and protobuf than
+# install_requires allows.
+try:
+    GRPC_TOOLS_VERSION = version('grpcio-tools')
+except PackageNotFoundError:
+    GRPC_TOOLS_VERSION = GRPC_VERSION
 
 
 class GrpcTool(distutils.cmd.Command):
@@ -88,7 +96,7 @@ setup(
     ],
     setup_requires=[
         'wheel',
-        'grpcio-tools>={}'.format(GRPC_VERSION)
+        'grpcio-tools=={}'.format(GRPC_TOOLS_VERSION)
     ],
     tests_require=[
         'pytest',
