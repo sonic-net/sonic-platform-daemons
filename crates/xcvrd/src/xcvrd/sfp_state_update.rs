@@ -1135,16 +1135,18 @@ impl PortMediaResolver for HalMediaResolver<'_> {
             .map(|t| CMIS_MODULE_TYPES.contains(&t))
             .unwrap_or(false);
         let api_opt: Option<&dyn CmisApi> = if is_cmis { Some(&api) } else { None };
-        // `is_copper` defaults true — the CmisApi seam has no `is_copper()` and Python
-        // defaults True on AttributeError. It only feeds the medium-lane-speed fallback
-        // key, never the primary vendor/media key the shipped profiles use.
+        let is_copper = media_settings_parser::is_copper_from_transceiver_dict(
+            physical_port,
+            transceiver_dict,
+            is_cmis,
+        );
         Some(get_media_settings_key(
             physical_port,
             transceiver_dict,
             port_speed,
             lane_count,
             api_opt,
-            true,
+            is_copper,
         ))
     }
 }
@@ -2581,6 +2583,124 @@ mod tests {
                 .as_deref(),
             Some(blocking_err.as_str()),
             "SW blocking error status must survive legacy-mode cleanup"
+        );
+    }
+
+    #[test]
+    fn hal_media_resolver_selects_optical_vs_copper_medium_key() {
+        // CMIS optical module (sm_media_interface) -> OPTICAL50, not COPPER50.
+        let cmis_optical = json!({
+            "manufacturer": "Arista",
+            "model": "OSFP-400G-DR4",
+            "type_abbrv_name": "OSFP-8X",
+            "cable_type": "Length SMF(km)",
+            "cable_length": 0.5,
+            "specification_compliance": "sm_media_interface",
+        });
+        // CMIS passive copper DAC -> COPPER50.
+        let cmis_copper = json!({
+            "manufacturer": "Arista",
+            "model": "CAB-O-O-400G-1M",
+            "type_abbrv_name": "OSFP-8X",
+            "cable_type": "Length Cable Assembly(m)",
+            "cable_length": 1,
+            "specification_compliance": "passive_copper_media_interface",
+        });
+        // SFF-8636 optical (100GBASE-SR4) -> OPTICAL25.
+        let sff8636_optical = json!({
+            "manufacturer": "Arista",
+            "model": "QSFP-100G-SR4",
+            "type_abbrv_name": "QSFP28",
+            "cable_type": "Length OM3(m)",
+            "cable_length": 100,
+            "specification_compliance": "{'10/40G Ethernet Compliance Code': 'Extended', 'Extended Specification Compliance': '100GBASE-SR4 or 25GBASE-SR'}",
+        });
+        // SFF-8636 copper (100GBASE-CR4) -> COPPER25.
+        let sff8636_copper = json!({
+            "manufacturer": "Arista",
+            "model": "CAB-Q-Q-100G-1M",
+            "type_abbrv_name": "QSFP28",
+            "cable_type": "Length Cable Assembly(m)",
+            "cable_length": 1,
+            "specification_compliance": "{'10/40G Ethernet Compliance Code': 'Extended', 'Extended Specification Compliance': '100GBASE-CR4'}",
+        });
+        // SFF-8472 optical vs passive copper.
+        let sff8472_optical = json!({
+            "manufacturer": "Arista",
+            "model": "SFP-10G-SR",
+            "type_abbrv_name": "SFP",
+            "cable_type": "Length OM3(m)",
+            "cable_length": 100,
+            "specification_compliance": "{'SFP+CableTechnology': 'N/A'}",
+        });
+        let sff8472_copper = json!({
+            "manufacturer": "Arista",
+            "model": "CAB-SFP-SFP-1M",
+            "type_abbrv_name": "SFP",
+            "cable_type": "Length Cable Assembly(m)",
+            "cable_length": 1,
+            "specification_compliance": "{'SFP+CableTechnology': 'Passive Cable'}",
+        });
+
+        let hal = MockHal::with_sfps(vec![
+            MockSfp::present().with_info(cmis_optical.clone()),
+            MockSfp::present().with_info(cmis_copper.clone()),
+            MockSfp::present().with_info(sff8636_optical.clone()),
+            MockSfp::present().with_info(sff8636_copper.clone()),
+            MockSfp::present().with_info(sff8472_optical.clone()),
+            MockSfp::present().with_info(sff8472_copper.clone()),
+        ]);
+        let resolver = HalMediaResolver { hal: &hal };
+        let td = json!({
+            "0": cmis_optical,
+            "1": cmis_copper,
+            "2": sff8636_optical,
+            "3": sff8636_copper,
+            "4": sff8472_optical,
+            "5": sff8472_copper,
+        });
+
+        assert_eq!(
+            resolver
+                .media_settings_key(0, &td, 400_000, 8)
+                .unwrap()
+                .medium_lane_speed_key,
+            "OPTICAL50"
+        );
+        assert_eq!(
+            resolver
+                .media_settings_key(1, &td, 400_000, 8)
+                .unwrap()
+                .medium_lane_speed_key,
+            "COPPER50"
+        );
+        assert_eq!(
+            resolver
+                .media_settings_key(2, &td, 100_000, 4)
+                .unwrap()
+                .medium_lane_speed_key,
+            "OPTICAL25"
+        );
+        assert_eq!(
+            resolver
+                .media_settings_key(3, &td, 100_000, 4)
+                .unwrap()
+                .medium_lane_speed_key,
+            "COPPER25"
+        );
+        assert_eq!(
+            resolver
+                .media_settings_key(4, &td, 10_000, 1)
+                .unwrap()
+                .medium_lane_speed_key,
+            "OPTICAL10"
+        );
+        assert_eq!(
+            resolver
+                .media_settings_key(5, &td, 10_000, 1)
+                .unwrap()
+                .medium_lane_speed_key,
+            "COPPER10"
         );
     }
 }

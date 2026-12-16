@@ -562,11 +562,10 @@ impl CmisManagerTask {
         0
     }
 
-    /// `get_sibling_port_configs` — sibling logical ports sharing this physical port.
-    ///
-    /// The breakout group is enumerated from the daemon's [`PortMapping`] — which is built
-    /// from CONFIG_DB `PORT` and is authoritative — rather than a separate key enumeration
-    /// that can fail or disagree with the current breakout mapping.
+    /// `get_sibling_port_configs` — sibling logical ports sharing this physical port,
+    /// read live from CONFIG_DB `PORT` (mirroring Python's `cfg_port_tbl.getKeys()`),
+    /// so runtime breakout changes are reflected immediately without relying on the
+    /// start-up [`PortMapping`].
     pub fn get_sibling_port_configs(&self, lport: &str) -> Vec<SiblingConfig> {
         let mut siblings = Vec::new();
         let pport = self.port_dict.get(lport).and_then(|p| p.index);
@@ -574,15 +573,7 @@ impl CmisManagerTask {
             .xcvr_table_helper
             .get_cfg_port_tbl(self.get_asic_id(lport));
 
-        let group: Vec<String> = match pport {
-            Some(p) if p >= 0 => self
-                .port_mapping
-                .get_physical_to_logical(p as usize)
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-
-        for sibling_lport in group {
+        for sibling_lport in cfg.get_keys() {
             let Some(row) = cfg.get(&sibling_lport) else {
                 continue;
             };
@@ -592,6 +583,9 @@ impl CmisManagerTask {
                 continue;
             };
             let Ok(sib_pport) = sib_pport_raw.parse::<i64>() else {
+                log::error!(
+                    "{lport}: invalid index value for sibling port {sibling_lport}: {sib_pport_raw}"
+                );
                 continue;
             };
             if Some(sib_pport) != pport {
@@ -606,6 +600,9 @@ impl CmisManagerTask {
             let (Ok(sib_speed), Ok(sib_subport)) =
                 (speed_raw.parse::<i64>(), subport_raw.parse::<i64>())
             else {
+                log::error!(
+                    "{lport}: invalid speed or subport value for sibling port {sibling_lport}: speed={speed_raw}, subport={subport_raw}"
+                );
                 continue;
             };
 
@@ -2223,9 +2220,10 @@ mod tests {
         assert_eq!(task.port_dict["Ethernet0"].lanes.as_deref(), Some("1"));
     }
 
-    // Sibling discovery must remain valid even if separate key enumeration fails.
+    // Sibling discovery reads live from CONFIG_DB `PORT` (`cfg.get_keys()`) rather than
+    // the start-up `PortMapping`, so an empty CONFIG_DB key list returns no siblings.
     #[test]
-    fn test_get_sibling_port_configs_uses_port_mapping_not_written_keys() {
+    fn test_get_sibling_port_configs_reads_live_cfg_port_keys() {
         let th = helper();
         let cfg = th.get_cfg_port_tbl(0);
         for sp in 1..=8i64 {
@@ -2239,27 +2237,16 @@ mod tests {
                 ]),
             );
         }
-        // Rows remain readable by key despite missing enumeration results.
-        cfg.as_any()
-            .downcast_ref::<crate::mock::MockDbTable>()
-            .expect("helper() builds mock tables")
-            .clear_tracked_keys_for_test();
-        assert!(
-            cfg.get_keys().is_empty(),
-            "test must model missing key enumeration"
-        );
-
+        // Start-up PortMapping only has Ethernet0 (stale), while CONFIG_DB PORT has all 8.
         let mut pm = PortMapping::new();
-        for sp in 1..=8i64 {
-            pm.handle_port_change_event(&PortChangeEvent::new(
-                format!("Ethernet{}", sp - 1),
-                Some(1),
-                0,
-                PortChangeEventType::Add,
-                "CONFIG_DB".to_string(),
-                "PORT".to_string(),
-            ));
-        }
+        pm.handle_port_change_event(&PortChangeEvent::new(
+            "Ethernet0".to_string(),
+            Some(1),
+            0,
+            PortChangeEventType::Add,
+            "CONFIG_DB".to_string(),
+            "PORT".to_string(),
+        ));
         let hal: Arc<dyn Hal> = Arc::new(MockHal::with_sfps(vec![
             MockSfp::present(),
             MockSfp::present(),
@@ -2280,8 +2267,8 @@ mod tests {
         assert_eq!(
             siblings.len(),
             8,
-            "all eight breakout subports must be found via PortMapping even though the \
-             CONFIG_DB table reports no written keys; got {siblings:?}"
+            "all eight breakout subports must be found from CONFIG_DB PORT even when \
+             PortMapping is stale; got {siblings:?}"
         );
 
         // ...and therefore the module must NOT look like it needs decommissioning.
@@ -4412,5 +4399,90 @@ mod tests {
         task.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED);
         task.rescue_present_ports_stuck_removed();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after_first);
+    }
+
+    /// Runtime breakout change (1x400G -> 2x200G): `port_mapping` still reflects the
+    /// start-up 1x400G layout (only `Ethernet0`), while CONFIG_DB `PORT` now contains
+    /// both `Ethernet0` (subport 1) and `Ethernet4` (subport 2). Reading siblings from
+    /// CONFIG_DB `PORT` must discover both subports so `get_desired_app_map()` covers
+    /// all 8 lanes and `is_decommission_required()` returns `false` when both subports
+    /// are already active on app 2.
+    #[test]
+    fn get_sibling_port_configs_reflects_runtime_breakout_change() {
+        let th = helper();
+        // Start-up PortMapping only knows about Ethernet0 (pre-breakout 1x400G).
+        let mut mapping = PortMapping::new();
+        mapping.handle_port_change_event(&PortChangeEvent::new(
+            "Ethernet0".to_string(),
+            Some(1),
+            0,
+            PortChangeEventType::Add,
+            "CONFIG_DB".to_string(),
+            "PORT".to_string(),
+        ));
+
+        // Runtime CONFIG_DB PORT updated to 2x200G: Ethernet0 (subport 1) + Ethernet4 (subport 2).
+        let cfg = th.get_cfg_port_tbl(0);
+        cfg.set(
+            "Ethernet0",
+            &row(&[
+                ("speed", "200000"),
+                ("lanes", "1,2,3,4"),
+                ("subport", "1"),
+                ("index", "1"),
+            ]),
+        );
+        cfg.set(
+            "Ethernet4",
+            &row(&[
+                ("speed", "200000"),
+                ("lanes", "5,6,7,8"),
+                ("subport", "2"),
+                ("index", "1"),
+            ]),
+        );
+
+        let hal = Arc::new(MockHal::with_sfps(vec![
+            MockSfp::absent(),
+            MockSfp::present(),
+        ]));
+        let mut task = task_with(mapping, hal, th, noop_factory());
+        for lport in ["Ethernet0", "Ethernet4"] {
+            task.port_dict.insert(
+                lport.to_string(),
+                PortInfo {
+                    asic_id: 0,
+                    index: Some(1),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let api = MockCmisApi::new();
+        api.set_application_by_lane(2);
+        api.set_application_advertisement(json!({
+            "1": {"host_electrical_interface_id": "400GAUI-8 C2M", "host_lane_count": 8, "host_lane_assignment_options": 1},
+            "2": {"host_electrical_interface_id": "200GAUI-4 C2M", "host_lane_count": 4, "host_lane_assignment_options": 0x11}
+        }));
+        api.set_active_apsel(all_lanes_apsel(2));
+
+        let mut siblings: Vec<String> = task
+            .get_sibling_port_configs("Ethernet0")
+            .into_iter()
+            .map(|s| s.lport)
+            .collect();
+        siblings.sort();
+        assert_eq!(siblings, vec!["Ethernet0", "Ethernet4"]);
+
+        assert_eq!(
+            task.get_desired_app_map(&api, "Ethernet0"),
+            vec![2, 2, 2, 2, 2, 2, 2, 2]
+        );
+        assert_eq!(
+            task.get_desired_app_map(&api, "Ethernet4"),
+            vec![2, 2, 2, 2, 2, 2, 2, 2]
+        );
+        assert!(!task.is_decommission_required(&api, "Ethernet0"));
+        assert!(!task.is_decommission_required(&api, "Ethernet4"));
     }
 }

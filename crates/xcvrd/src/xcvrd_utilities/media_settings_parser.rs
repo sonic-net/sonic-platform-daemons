@@ -561,6 +561,66 @@ fn media_len_nonzero(v: &Value) -> bool {
     }
 }
 
+/// Derive whether the transceiver on `physical_port` is copper (`true`) or optical
+/// (`false`), matching Python `common.is_copper()` across CMIS, SFF-8636, SFF-8436,
+/// and SFF-8472 modules (and defaulting `true` when the medium cannot be determined,
+/// mirroring `common.is_copper()`'s `NotImplementedError`/`AttributeError` fallback).
+pub fn is_copper_from_transceiver_dict(
+    physical_port: usize,
+    transceiver_dict: &Value,
+    is_cmis: bool,
+) -> bool {
+    const ETH_10_40G_COMPLIANCE: &str = "10/40G Ethernet Compliance Code";
+    const EXT_SPEC_COMPLIANCE: &str = "Extended Specification Compliance";
+    const SFP_CABLE_TECH: &str = "SFP+CableTechnology";
+
+    let Some(entry) = transceiver_dict.get(physical_port.to_string()) else {
+        return true;
+    };
+    let Some(spec) = entry
+        .get("specification_compliance")
+        .and_then(|v| v.as_str())
+    else {
+        return true;
+    };
+
+    if is_cmis {
+        // Mirrors `CmisApi.is_copper()`:
+        // `media_intf = self.get_module_media_type()`
+        // `return media_intf == "passive_copper_media_interface" if media_intf else None`
+        // `get_media_settings_key` treats `None` as falsy ("OPTICAL"), and any empty/absent
+        // string falls back to `true` only if unreadable; non-empty CMIS media type strings
+        // are `"passive_copper_media_interface"` iff copper.
+        if spec.is_empty() {
+            return false;
+        }
+        return spec == "passive_copper_media_interface";
+    }
+
+    let Some(dict) = parse_py_dict_str(spec) else {
+        return true;
+    };
+
+    // SFF-8636 (has Extended Specification Compliance) and SFF-8436 (10/40G Ethernet only):
+    // mirrors `Sff8636Api.is_copper()` and `Sff8436Api.is_copper()`.
+    if let Some(eth) = dict.get(ETH_10_40G_COMPLIANCE).and_then(|v| v.as_str()) {
+        if let Some(ext) = dict.get(EXT_SPEC_COMPLIANCE).and_then(|v| v.as_str()) {
+            return eth == "40GBASE-CR4"
+                || ext.contains("CR")
+                || ext.contains("ACC")
+                || ext.contains("Copper");
+        }
+        return eth == "40GBASE-CR4";
+    }
+
+    // SFF-8472: mirrors `Sff8472Api.is_copper()`.
+    if let Some(cable_tech) = dict.get(SFP_CABLE_TECH).and_then(|v| v.as_str()) {
+        return cable_tech == "Passive Cable";
+    }
+
+    true
+}
+
 /// `get_media_settings_key` — build the vendor/media/lane-speed lookup key from the
 /// transceiver info dict. `api = Some` ⇒ CMIS (compliance code is the raw spec string);
 /// `is_copper` selects `COPPER`/`OPTICAL` for the medium-lane-speed key.
