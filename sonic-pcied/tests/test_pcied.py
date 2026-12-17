@@ -51,7 +51,7 @@ def test_read_id_file():
 def test_load_platform_pcieutil():
     with patch('pcied.log') as mock_log:
         # Case 1: Successfully get platform path
-        with patch('pcied.device_info.get_paths_to_platform_and_hwsku_dirs', return_value=('/tmp', None)), \
+        with patch('pcied.device_info.get_path_to_platform_dir', return_value='/tmp'), \
              patch('sonic_platform.pcie.Pcie') as mock_pcie:
             instance = mock_pcie.return_value
             result = pcied.load_platform_pcieutil()
@@ -61,7 +61,7 @@ def test_load_platform_pcieutil():
             mock_log.log_error.assert_not_called()
 
         # Case 2: Exception when getting platform path
-        with patch('pcied.device_info.get_paths_to_platform_and_hwsku_dirs', side_effect=TypeError("Platform info not available")):
+        with patch('pcied.device_info.get_path_to_platform_dir', side_effect=TypeError("Platform info not available")):
             result = pcied.load_platform_pcieutil()
 
             assert result is None
@@ -69,7 +69,7 @@ def test_load_platform_pcieutil():
 
 
     # Cases 3-5: Test with /tmp as platform path
-    with patch('pcied.device_info.get_paths_to_platform_and_hwsku_dirs', return_value=('/tmp', None)), \
+    with patch('pcied.device_info.get_path_to_platform_dir', return_value='/tmp'), \
          patch('pcied.log') as mock_log:
 
         # Case 3: Successfully import sonic_platform.pcie.Pcie
