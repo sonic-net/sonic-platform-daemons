@@ -291,7 +291,8 @@ class MockPsu(psu_base.PsuBase):
                  voltage_high_th=13.0,
                  replaceable=True,
                  in_current=0.72,
-                 in_voltage=220.25):
+                 in_voltage=220.25,
+                 in_power=158.5):
         super(MockPsu, self).__init__()
         self._name = name
         self._presence = presence
@@ -312,6 +313,7 @@ class MockPsu(psu_base.PsuBase):
         self._status_led_color = self.STATUS_LED_COLOR_OFF
         self._in_voltage = in_voltage
         self._in_current = in_current
+        self._in_power = in_power
         self._max_supplied_power = 'N/A'
 
     def get_voltage(self):
@@ -405,3 +407,6 @@ class MockPsu(psu_base.PsuBase):
 
     def get_input_voltage(self):
         return self._in_voltage
+
+    def get_input_power(self):
+        return self._in_power
