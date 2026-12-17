@@ -3384,6 +3384,7 @@ class TestXcvrdScript(object):
         mock_get_status_tbl.set = MagicMock()
         task.xcvr_table_helper.get_status_sw_tbl.return_value = mock_get_status_tbl
         field = 'cmis_default_adopted_boot_id'
+        task._startup_modules[1] = (b'\x01\x02\x03', 'SERIAL-001')
         task.update_port_transceiver_status_table_sw_cmis_state('Ethernet0', CMIS_STATE_READY, default_adopted=True)
         assert dict(mock_get_status_tbl.set.call_args.args[1]) == {'cmis_state': CMIS_STATE_READY, field: task._boot_id}
         for state in (CMIS_STATE_UNKNOWN, CMIS_STATE_INSERTED, CMIS_STATE_DP_PRE_INIT_CHECK, CMIS_STATE_DP_DEINIT,
@@ -4154,52 +4155,41 @@ class TestXcvrdScript(object):
         mock_fetch.assert_not_called()
         task.log_error.assert_not_called()
 
-    @pytest.mark.parametrize("warm_restart, fast_reboot, precoding_update_required, expected_state", [
+    @pytest.mark.parametrize("warm_restore, fast_reboot, precoding_update_required, expected_state", [
         (False, False, False, CMIS_STATE_READY),
         (False, False, True, CMIS_STATE_DP_DEINIT),
-        (True, False, True, CMIS_STATE_READY),
+        (True, False, True, CMIS_STATE_DP_DEINIT),
+        (True, False, False, CMIS_STATE_READY),
         (False, True, True, CMIS_STATE_READY),
+        (True, True, True, CMIS_STATE_READY),
     ])
-    def test_CmisManagerTask_dp_pre_init_check_module_precoding(self, warm_restart, fast_reboot,
+    def test_CmisManagerTask_dp_pre_init_check_module_precoding(self, warm_restore, fast_reboot,
                                                                 precoding_update_required, expected_state):
         mock_xcvr_api = MagicMock()
         mock_xcvr_api.is_coherent_module = MagicMock(return_value=False)
         port_mapping = PortMapping()
         stop_event = threading.Event()
-        sfp = MagicMock()
-        sfp.get_presence.return_value = True
-        task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: sfp}, stop_event)
-        task.port_dict['Ethernet0'] = {'index': 1, 'asic_id': 0, 'api': mock_xcvr_api,
-                                       'appl': 1, 'host_lanes_mask': 0xff}
-        task.get_active_config_status = MagicMock(return_value='ConfigSuccess')
-        task.is_warm_restart_for_lport = MagicMock(return_value=warm_restart)
-        task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=fast_reboot)
-        task.is_module_precoding_update_required = MagicMock(return_value=precoding_update_required)
-        task.post_port_active_apsel_to_db = MagicMock()
-        task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
-
-        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') == (expected_state == CMIS_STATE_DP_DEINIT)
+        with patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='')), \
+                patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete',
+                      MagicMock(return_value=warm_restore)), \
+                patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=fast_reboot)):
+            task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, stop_event)
+            task.port_dict['Ethernet0'] = {'index': 1, 'asic_id': 0, 'api': mock_xcvr_api,
+                                           'appl': 1, 'host_lanes_mask': 0xff}
+            task.get_active_config_status = MagicMock(return_value='ConfigSuccess')
+            task.is_module_precoding_update_required = MagicMock(return_value=precoding_update_required)
+            task.post_port_active_apsel_to_db = MagicMock()
+            task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
+            assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') == (expected_state == CMIS_STATE_DP_DEINIT)
         if expected_state == CMIS_STATE_READY:
             task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
                 'Ethernet0', expected_state, default_adopted=False)
         else:
             task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with('Ethernet0', expected_state)
-        if warm_restart or fast_reboot:
+        if fast_reboot:
             task.is_module_precoding_update_required.assert_not_called()
-
-    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='asic1'))
-    @patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True))
-    def test_CmisManagerTask_is_warm_restart_for_lport(self):
-        port_mapping = PortMapping()
-        port_mapping.logical_to_asic = {'Ethernet0': 1}
-        stop_event = threading.Event()
-        task = CmisManagerTask(['asic1'], port_mapping, {1: MagicMock()}, stop_event)
-        common.is_syncd_warm_restore_complete.assert_called_once_with('asic1')
-        common.is_syncd_warm_restore_complete.reset_mock()
-
-        assert task.is_warm_restart_for_lport('Ethernet0') is True
-        assert task.is_warm_restart_for_lport('Ethernet999') is False
-        common.is_syncd_warm_restore_complete.assert_not_called()
+        else:
+            task.is_module_precoding_update_required.assert_called_once_with('Ethernet0')
 
     def _ap_conf_task(self, mock_xcvr_api, startup_presence=True):
         port_mapping = PortMapping()
@@ -4207,6 +4197,7 @@ class TestXcvrdScript(object):
         stop_event = threading.Event()
         sfp = MagicMock()
         sfp.get_presence.return_value = startup_presence
+        sfp.get_xcvr_api.return_value = mock_xcvr_api
         task = CmisManagerTask(DEFAULT_NAMESPACE, port_mapping, {1: sfp}, stop_event)
         task.xcvr_table_helper = MagicMock()
         task.update_port_transceiver_status_table_sw_cmis_state = MagicMock()
@@ -4233,13 +4224,19 @@ class TestXcvrdScript(object):
         api.get_rx_output_status.return_value = {'RxOutputStatus{}'.format(i): True for i in range(5, 9)}
         api.get_tx_output_status.return_value = {'TxOutputStatus{}'.format(i): True for i in range(5, 9)}
         fields = {}
-        for field, offset in (('Staged Control Set ApSel_0_5', 2197), ('ActiveAppSelLane5', 2386)):
+        for field, offset, size in (('Staged Control Set ApSel_0_5', 2197, 1),
+                                    ('ActiveAppSelLane5', 2386, 1),
+                                    ('VendorOUI', 145, 3), ('VendorSN', 166, 16)):
             fields[field] = MagicMock()
             fields[field].get_offset.return_value = offset
-        controls = {2197: bytes([0x18] * 4), 2386: bytes([0x18] * 4)}
+            fields[field].get_size.return_value = size
+        startup = getattr(request, 'param', True)
+        identity = b'\x01\x02\x03' + b' ' * 18 + b'SERIAL-001'.ljust(16)
+        controls = {2197: bytes([0x18] * 4), 2386: bytes([0x18] * 4),
+                    145: identity if startup != 'missing-identity' else None}
         api.xcvr_eeprom.mem_map.get_field.side_effect = fields.__getitem__
         api.xcvr_eeprom.read_raw.side_effect = lambda offset, count, return_raw: controls[offset]
-        task = self._ap_conf_task(api, getattr(request, 'param', True))
+        task = self._ap_conf_task(api, startup is not False)
         task.is_warm_restart_for_lport = MagicMock(return_value=False)
         task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=False)
         task.log_notice = MagicMock()
@@ -4260,8 +4257,6 @@ class TestXcvrdScript(object):
         task.xcvr_table_helper.get_status_sw_tbl.return_value = table
         del task.update_port_transceiver_status_table_sw_cmis_state  # Use real state transitions
         task.is_decommission_required = MagicMock(return_value=False)
-        task.on_physical_presence_events([(1, SFP_STATUS_INSERTED)])  # Platform startup inventory
-        task._handle_physical_presence_events()
         prior_boot = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
         table.set(lport, [('cmis_state', CMIS_STATE_READY), ('cmis_default_adopted_boot_id', prior_boot)])
         events = [('CONFIG_DB', 'PORT', {'speed': '800000'}, CMIS_STATE_READY),
@@ -4288,10 +4283,6 @@ class TestXcvrdScript(object):
     def test_CmisManagerTask_removal_during_adoption(self, default_datapath, event_port, events, expected_state):
         task, _, _ = default_datapath
         lport = 'Ethernet0'
-        if event_port != task.port_dict[lport]['index']:
-            task.port_obj_dict[event_port] = MagicMock()
-            task.port_obj_dict[event_port].get_presence.return_value = True
-            task._startup_pports = task._get_startup_present_ports()
         table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
         task.xcvr_table_helper.get_status_sw_tbl.return_value = table
         del task.update_port_transceiver_status_table_sw_cmis_state
@@ -4300,7 +4291,7 @@ class TestXcvrdScript(object):
 
         def notify():
             for event in events:
-                task.on_physical_presence_events([(event_port, event)])
+                task.on_physical_presence_events([(event_port, event)], PortMapping(), task.xcvr_table_helper)
 
         def notify_during_refresh(api, port):
             producer = threading.Thread(target=notify)
@@ -4321,6 +4312,55 @@ class TestXcvrdScript(object):
 
         task._handle_physical_presence_events()
         assert common.get_cmis_state_from_state_db(lport, table) == expected_state
+
+    @pytest.mark.parametrize("default_datapath,replacement_timing", [
+        (True, 'before-check'), (True, 'before-publish'), ('missing-identity', 'before-check'),
+    ], indirect=['default_datapath'])
+    def test_CmisManagerTask_adoption_requires_live_startup_identity(self, default_datapath, replacement_timing):
+        task, api, reads = default_datapath
+        lport = 'Ethernet0'
+        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        task.xcvr_table_helper.get_status_sw_tbl.return_value = table
+        del task.update_port_transceiver_status_table_sw_cmis_state
+        api.get_serial.return_value = 'SERIAL-001'  # Cached API object survives until SFP processes the event.
+
+        def replace_module(*_):
+            reads[145] = b'\x01\x02\x03' + b' ' * 18 + b'SERIAL-002'.ljust(16)
+
+        if replacement_timing == 'before-publish':
+            task.post_port_info_after_power_up_to_db.side_effect = replace_module
+        else:
+            replace_module()
+        task.handle_cmis_dp_pre_init_check_state(lport)
+        assert common.get_cmis_state_from_state_db(lport, table) == CMIS_STATE_DP_DEINIT
+        assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
+        api.get_serial.assert_not_called()
+        api.set_datapath_deinit.assert_not_called()
+
+    @patch('xcvrd.xcvrd_utilities.common.get_cmis_application_desired', return_value=1)
+    def test_CmisManagerTask_cage_decommission_restarts_adopted_sibling(self, desired, default_datapath):
+        task, api, _ = default_datapath
+        lead, sibling = 'Ethernet0', 'Ethernet4'
+        task.port_dict[sibling] = dict(task.port_dict[lead])
+        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        task.xcvr_table_helper.get_status_sw_tbl.return_value = table
+        del task.update_port_transceiver_status_table_sw_cmis_state
+        assert not task.handle_cmis_dp_pre_init_check_state(sibling)
+        assert table.hget(sibling, 'cmis_default_adopted_boot_id') == (True, task._boot_id)
+        task.is_decommission_required = MagicMock(return_value=True)
+        assert not task.handle_cmis_inserted_state(lead)
+        assert common.get_cmis_state_from_state_db(lead, table) == CMIS_STATE_DP_DEINIT
+        assert common.get_cmis_state_from_state_db(sibling, table) == CMIS_STATE_INSERTED
+        assert table.hget(sibling, 'cmis_default_adopted_boot_id') == (True, '')
+        assert not task.handle_cmis_inserted_state(sibling)
+        assert common.get_cmis_state_from_state_db(sibling, table) == CMIS_STATE_INSERTED
+        api.set_datapath_deinit.assert_not_called()
+
+        task.clear_decomm_pending(lead)
+        task.is_decommission_required.return_value = False
+        assert task.handle_cmis_inserted_state(sibling)
+        assert task.handle_cmis_dp_pre_init_check_state(sibling)
+        assert common.get_cmis_state_from_state_db(sibling, table) == CMIS_STATE_DP_DEINIT
 
     @pytest.mark.parametrize("reader, key, value", [
         ('get_config_datapath_hostlane_status', 'ConfigStatusLane6', 'ConfigInProgress'),
@@ -4398,6 +4438,20 @@ class TestXcvrdScript(object):
         api.set_module_precoding.assert_not_called()
         api.stage_custom_si_settings.assert_not_called()
 
+    @pytest.mark.parametrize("fast_reboot", [False, True], ids=['warm', 'fast'])
+    def test_CmisManagerTask_default_datapath_restore_precoding_mismatch(self, default_datapath, fast_reboot):
+        task, _, _ = default_datapath
+        task.is_warm_restart_for_lport.return_value = not fast_reboot
+        task.is_fast_reboot_enabled_for_lport.return_value = fast_reboot
+        task.is_module_precoding_update_required = MagicMock(return_value=True)
+        assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') is not fast_reboot
+        if fast_reboot:
+            task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+                'Ethernet0', CMIS_STATE_READY, default_adopted=True)
+        else:
+            task.update_port_transceiver_status_table_sw_cmis_state.assert_called_once_with(
+                'Ethernet0', CMIS_STATE_DP_DEINIT)
+
     def test_CmisManagerTask_default_datapath_restore_requires_output_readback(self, default_datapath):
         task, api, _ = default_datapath
         task.is_warm_restart_for_lport.return_value = True
@@ -4441,7 +4495,7 @@ class TestXcvrdScript(object):
         if swap:
             assert not task.handle_cmis_dp_pre_init_check_state(lport)
             assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, task._boot_id)
-            task.on_physical_presence_events([(1, SFP_STATUS_REMOVED)])
+            task.on_physical_presence_events([(1, SFP_STATUS_REMOVED)], PortMapping(), task.xcvr_table_helper)
             task._handle_physical_presence_events()  # No inventory DEL required
             assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
             api = copy.deepcopy(api)
@@ -4451,7 +4505,7 @@ class TestXcvrdScript(object):
         api.get_config_datapath_hostlane_status.return_value = {'ConfigStatusLane{}'.format(i): status for i in range(5, 9)}
         if host_tx == 'false':
             api.get_datapath_tx_turnoff_duration.return_value = 500
-        task.on_physical_presence_events([(1, SFP_STATUS_INSERTED)])
+        task.on_physical_presence_events([(1, SFP_STATUS_INSERTED)], PortMapping(), task.xcvr_table_helper)
         task.on_port_update_event(PortChangeEvent(lport, -1, 0, PortChangeEvent.PORT_SET, {}, 'STATE_DB', 'TRANSCEIVER_INFO'))
         task._handle_physical_presence_events()
         task.process_single_lport(lport, info)
@@ -6127,6 +6181,27 @@ class TestXcvrdScript(object):
             lport='INVALID_PORT'
         assert task.is_port_in_cmis_initialization_process(lport) == expected_result
 
+    @pytest.mark.parametrize("skip_cmis_manager, query_lport, cmis_states, expected_result", [
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_DP_INIT, 'Ethernet3': CMIS_STATE_READY}, True),
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_UNKNOWN}, True),
+        (False, 'Ethernet2', {'Ethernet0': CMIS_STATE_DP_TXON, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_READY}, True),
+        (False, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_READY, 'Ethernet2': CMIS_STATE_FAILED, 'Ethernet3': CMIS_STATE_REMOVED}, False),
+        (True, 'Ethernet0', {'Ethernet0': CMIS_STATE_READY, 'Ethernet1': CMIS_STATE_DP_INIT, 'Ethernet2': CMIS_STATE_READY, 'Ethernet3': CMIS_STATE_READY}, False),
+    ])
+    @patch('xcvrd.xcvrd_utilities.common.get_cmis_state_from_state_db')
+    def test_DomInfoUpdateTask_is_port_in_cmis_initialization_process_breakout(
+        self, mock_get_cmis_state_from_state_db, skip_cmis_manager, query_lport, cmis_states, expected_result
+    ):
+        port_mapping = PortMapping()
+        mock_sfp_obj_dict = MagicMock()
+        stop_event = threading.Event()
+        task = DomInfoUpdateTask(DEFAULT_NAMESPACE, port_mapping, mock_sfp_obj_dict, stop_event, skip_cmis_manager)
+        task.xcvr_table_helper = XcvrTableHelper(DEFAULT_NAMESPACE)
+        for lport in ['Ethernet0', 'Ethernet1', 'Ethernet2', 'Ethernet3']:
+            task.on_port_config_change(PortChangeEvent(lport, 1, 0, PortChangeEvent.PORT_ADD))
+        mock_get_cmis_state_from_state_db.side_effect = lambda lport, tbl: cmis_states[lport]
+        assert task.is_port_in_cmis_initialization_process(query_lport) == expected_result
+
     def test_beautify_dom_info_dict(self):
         dom_info_dict = {
             'temperature': '0C',
@@ -6908,7 +6983,8 @@ class TestXcvrdScript(object):
         # Test state machine: handle SFP remove event
         task.cmis_presence_callback = MagicMock()
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with([(1, SFP_STATUS_REMOVED)])
+        task.cmis_presence_callback.assert_called_once_with(
+            [(1, SFP_STATUS_REMOVED)], task.port_mapping, task.xcvr_table_helper)
         assert mock_update_status.call_count == 1
         assert mock_del_dom.call_count == 1
 
@@ -6919,7 +6995,8 @@ class TestXcvrdScript(object):
         mock_del_dom.reset_mock()
         # Test state machine: handle SFP error event
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with([(1, SFP_STATUS_REMOVED)])
+        task.cmis_presence_callback.assert_called_once_with(
+            [(1, SFP_STATUS_REMOVED)], task.port_mapping, task.xcvr_table_helper)
         assert mock_update_status.call_count == 1
         assert mock_del_dom.call_count == 1
 
@@ -7863,7 +7940,8 @@ class TestXcvrdScript(object):
         mock_change_event.return_value = (True, {str(OWNED_PORT): SFP_STATUS_INSERTED, str(FOREIGN_PORT): SFP_STATUS_INSERTED}, {})
         stop_event.is_set = MagicMock(side_effect=[False, True])
         task.task_worker(stop_event, sfp_error_event)
-        task.cmis_presence_callback.assert_called_once_with([(OWNED_PORT, SFP_STATUS_INSERTED)])
+        task.cmis_presence_callback.assert_called_once_with(
+            [(OWNED_PORT, SFP_STATUS_INSERTED)], task.port_mapping, task.xcvr_table_helper)
         mock_update_status.assert_called_once()
         assert mock_update_status.call_args[0][0] == 'Ethernet0'
         mock_post_sfp_info.assert_called_once()
@@ -7882,7 +7960,8 @@ class TestXcvrdScript(object):
         mock_post_sfp_info.assert_not_called()
         mock_get_port_device.assert_not_called()
         mock_device.remove_xcvr_api.assert_not_called()
-        task.cmis_presence_callback.assert_called_once_with([(OWNED_PORT, SFP_STATUS_INSERTED)])
+        task.cmis_presence_callback.assert_called_once_with(
+            [(OWNED_PORT, SFP_STATUS_INSERTED)], task.port_mapping, task.xcvr_table_helper)
 
     @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())
@@ -7890,15 +7969,22 @@ class TestXcvrdScript(object):
     def test_SfpStateUpdateTask_batch_removals_before_io(self, get_device):
         mapping = PortMapping()
         devices = {1: MagicMock(), 2: MagicMock()}
-        for pport, lport in ((1, 'Ethernet0'), (2, 'Ethernet8')):
-            mapping.handle_port_change_event(PortChangeEvent(lport, pport, 0, PortChangeEvent.PORT_ADD))
+        for pport, lport, asic in ((1, 'Ethernet0', 0), (2, 'Ethernet8', 0), (2, 'Ethernet12', 1)):
+            mapping.handle_port_change_event(PortChangeEvent(lport, pport, asic, PortChangeEvent.PORT_ADD))
             devices[pport].get_presence.return_value = True
         stop = threading.Event()
         cmis = CmisManagerTask(DEFAULT_NAMESPACE, mapping, devices, stop)
-        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
-        cmis.xcvr_table_helper.get_status_sw_tbl = MagicMock(return_value=table)
+        cmis._startup_modules.update({1: (b'\x01\x02\x03', 'FIRST'), 2: (b'\x01\x02\x03', 'SECOND')})
+        tables = {asic: Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE) for asic in (0, 1)}
+        table = tables[0]
+        cmis.xcvr_table_helper.get_status_sw_tbl = MagicMock(side_effect=tables.__getitem__)
+        cmis.update_port_transceiver_status_table_sw_cmis_state('Ethernet0', CMIS_STATE_READY, default_adopted=True)
         cmis.update_port_transceiver_status_table_sw_cmis_state('Ethernet8', CMIS_STATE_DP_PRE_INIT_CHECK)
+        tables[1].set('Ethernet12', [('cmis_state', CMIS_STATE_READY),
+                                     ('cmis_default_adopted_boot_id', cmis._boot_id)])
         sfp = SfpStateUpdateTask(DEFAULT_NAMESPACE, mapping, devices, stop, threading.Event())
+        sfp.xcvr_table_helper.get_status_sw_tbl = MagicMock(side_effect=tables.__getitem__)
+        sfp.xcvr_table_helper.get_state_port_tbl = MagicMock()
         sfp.cmis_presence_callback = cmis.on_physical_presence_events
         sfp.init = MagicMock()
         sfp.delete_port_data_from_db = MagicMock()
@@ -7909,19 +7995,20 @@ class TestXcvrdScript(object):
             return True, {'1': SFP_STATUS_REMOVED, '2': SFP_STATUS_REMOVED}, {}
 
         def finish_second_adoption():
+            assert table.hget('Ethernet0', 'cmis_default_adopted_boot_id') == (False, None)
+            assert tables[1].hget('Ethernet12', 'cmis_default_adopted_boot_id') == (False, None)
             # CMIS finished validating the second cage before the SFP batch arrived.
-            cmis.update_port_transceiver_status_table_sw_cmis_state('Ethernet8', CMIS_STATE_READY, default_adopted=True)
+            assert not cmis.update_port_transceiver_status_table_sw_cmis_state(
+                'Ethernet8', CMIS_STATE_READY, default_adopted=True)
 
         sfp._get_port_change_event = get_batch
         devices[1].remove_xcvr_api.side_effect = finish_second_adoption
         sfp.task_worker(stop, sfp.sfp_error_event)
         devices[1].remove_xcvr_api.assert_called_once()
-        assert common.get_cmis_state_from_state_db('Ethernet8', table) == CMIS_STATE_DP_PRE_INIT_CHECK
-        assert table.hget('Ethernet8', 'cmis_default_adopted_boot_id') == (True, '')
         cmis._handle_physical_presence_events()
-        for lport in ('Ethernet0', 'Ethernet8'):
-            assert common.get_cmis_state_from_state_db(lport, table) == CMIS_STATE_REMOVED
-            assert table.hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
+        for lport, asic in mapping.logical_to_asic.items():
+            assert common.get_cmis_state_from_state_db(lport, tables[asic]) == CMIS_STATE_REMOVED
+            assert tables[asic].hget(lport, 'cmis_default_adopted_boot_id') == (True, '')
 
     def make_mixed_ownership_task(self):
         """A task owning physical port 1 (Ethernet0), with a foreign port 2 (Ethernet8) also in the mapping."""

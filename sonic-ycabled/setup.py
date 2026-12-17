@@ -1,12 +1,20 @@
 from setuptools import setup, find_packages
 from setuptools.command.build_py import build_py as _build_py
 import distutils.command
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import os.path
 import sys
 
 GRPC_VERSION = '1.71.0'
 PROTOBUF_VERSION = '5.29.6'
+
+# Without a pin, an isolated build (pip wheel, python3 -m build) fetches the
+# newest grpcio-tools, whose modules need a newer grpcio and protobuf than
+# install_requires allows.
+try:
+    GRPC_TOOLS_VERSION = version('grpcio-tools')
+except PackageNotFoundError:
+    GRPC_TOOLS_VERSION = GRPC_VERSION
 
 
 class GrpcTool(distutils.cmd.Command):
@@ -18,11 +26,14 @@ class GrpcTool(distutils.cmd.Command):
 
     def run(self):
         import grpc_tools.protoc
+        from packaging.version import Version
 
+        # A newer generator is fine: its modules then need grpcio and
+        # protobuf at least as new as the generator.
         installed_version = version('grpcio-tools')
-        if installed_version != GRPC_VERSION:
+        if Version(installed_version) < Version(GRPC_VERSION):
             raise RuntimeError(
-                'grpcio-tools {} is required; found {}'.format(
+                'grpcio-tools {} or later is required; found {}'.format(
                     GRPC_VERSION, installed_version
                 )
             )
@@ -81,11 +92,11 @@ setup(
         'enum34; python_version < "3.4"',
         'sonic-py-common',
         'grpcio>={}'.format(GRPC_VERSION),
-        'protobuf>={},<6'.format(PROTOBUF_VERSION),
+        'protobuf>={},<8'.format(PROTOBUF_VERSION),
     ],
     setup_requires=[
         'wheel',
-        'grpcio-tools=={}'.format(GRPC_VERSION)
+        'grpcio-tools=={}'.format(GRPC_TOOLS_VERSION)
     ],
     tests_require=[
         'pytest',

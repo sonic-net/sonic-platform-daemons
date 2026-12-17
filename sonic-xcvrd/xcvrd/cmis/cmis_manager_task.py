@@ -73,25 +73,22 @@ class CmisManagerTask(threading.Thread):
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self._boot_id = self._read_boot_id()
-        self._startup_pports_lock = threading.Lock()
-        self._startup_pports = self._get_startup_present_ports()
+        self._adoption_lock = threading.Lock()
+        self._startup_modules = self._get_startup_modules()
+        self._adoption_rows = {}
         self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
         # Cache of gearbox line lanes dict, refreshed once per task_worker iteration.
         self._gearbox_lanes_dict = None
         self.fast_reboot_status = self.initialize_fast_reboot_status()
-        self.warm_restart_status = self.initialize_warm_restart_status()
+        self.warm_restart_status = {
+            ns: bool(common.is_syncd_warm_restore_complete(ns)) for ns in self.namespaces
+        }
 
     def initialize_fast_reboot_status(self):
         fast_reboot_status = {}
         for namespace in self.namespaces:
             fast_reboot_status[namespace] = bool(common.is_fast_reboot_enabled(namespace))
         return fast_reboot_status
-
-    def initialize_warm_restart_status(self):
-        warm_restart_status = {}
-        for namespace in self.namespaces:
-            warm_restart_status[namespace] = bool(common.is_syncd_warm_restore_complete(namespace))
-        return warm_restart_status
 
     def log_debug(self, message):
         helper_logger.log_debug(message)
@@ -127,31 +124,78 @@ class CmisManagerTask(threading.Thread):
             self.log_error("Cannot verify boot ID; disabling CMIS default adoption: {}".format(e))
             return None
 
-    def _get_startup_present_ports(self):
-        present = set()
+    def _get_startup_modules(self):
+        modules = {}
         for pport, device in self.port_obj_dict.items():
             try:
                 if device.get_presence() is True:
-                    present.add(pport)
+                    modules[pport] = None
+                    if self._boot_id:
+                        modules[pport] = self._read_module_identity(device.get_xcvr_api())
             except (AttributeError, NotImplementedError, OSError, RuntimeError) as e:
-                self.log_notice("Cannot verify startup presence for physical port {}: {}".format(pport, e))
-        return present
+                self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, e))
+        return modules
 
-    def _is_reboot_restore(self, lport):
-        return (self._has_startup_module(self.port_dict[lport].get('index')) and
-                (self.is_warm_restart_for_lport(lport) or self.is_fast_reboot_enabled_for_lport(lport)))
+    @staticmethod
+    def _read_module_identity(api):
+        # Vendor API getters can cache static fields across a swap. Read OUI
+        # through serial in one EEPROM operation, without using those getters.
+        try:
+            eeprom = api.xcvr_eeprom
+            oui_field = eeprom.mem_map.get_field(xcvr_fields.VENDOR_OUI_FIELD)
+            serial_field = eeprom.mem_map.get_field(xcvr_fields.VENDOR_SERIAL_NO_FIELD)
+            offset = oui_field.get_offset()
+            serial_offset = serial_field.get_offset() - offset
+            length = serial_offset + serial_field.get_size()
+            data = eeprom.read_raw(offset, length, return_raw=True)
+            if not isinstance(data, (bytes, bytearray)) or len(data) != length:
+                return None
+            oui = bytes(data[:oui_field.get_size()])
+            serial = data[serial_offset:].decode('ascii').strip()
+            if (len(oui) != 3 or oui in (b'\x00' * 3, b'\xff' * 3) or not serial.isprintable()
+                    or serial.upper() in ('N/A', 'NA', 'NONE', 'UNKNOWN')
+                    or not any(c.isalnum() and c != '0' for c in serial)):
+                return None
+            return oui, serial
+        except (AttributeError, KeyError, NotImplementedError, OSError, RuntimeError, TypeError, ValueError):
+            return None
 
     def _has_startup_module(self, pport):
-        with self._startup_pports_lock:
-            return pport in self._startup_pports
+        with self._adoption_lock:
+            return pport in self._startup_modules
 
-    def on_physical_presence_events(self, events):
-        """Record one SFP event batch under the same lock used to publish adopted READY."""
-        with self._startup_pports_lock:
+    def _revoke_startup_modules(self, pports, tables, port_mapping=None):
+        # Caller holds the publication lock and supplies its own Redis connection.
+        for pport in pports:
+            self._startup_modules.pop(pport, None)
+        for pport in pports:
+            # Include rows published before the SFP task caught up with a mapping change.
+            rows = self._adoption_rows.pop(pport, set())
+            if port_mapping is not None:
+                rows.update((lport, port_mapping.get_asic_id_for_logical_port(lport))
+                            for lport in port_mapping.get_physical_to_logical(pport) or ())
+            for lport, asic_id in rows:
+                if asic_id is not None:
+                    tables.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
+
+    def _matches_startup_module(self, port):
+        pport = port.get('index')
+        with self._adoption_lock:
+            identity = self._startup_modules.get(pport)
+        if identity is None:
+            return False
+        if self._read_module_identity(port['api']) == identity:
+            return True
+        with self._adoption_lock:
+            self._revoke_startup_modules((pport,), self.xcvr_table_helper)
+        return False
+
+    def on_physical_presence_events(self, events, port_mapping, tables):
+        """Revoke proof for the batch, then hand off state-machine changes to the CMIS thread."""
+        removed = {pport for pport, status in events if status == sfp_status_helper.SFP_STATUS_REMOVED}
+        with self._adoption_lock:
+            self._revoke_startup_modules(removed, tables, port_mapping)
             for pport, status in events:
-                if status == sfp_status_helper.SFP_STATUS_REMOVED:
-                    # Only the startup lifetime is eligible; insertion never restores membership.
-                    self._startup_pports.discard(pport)
                 self._physical_presence_events.put((pport, status))
 
     def _handle_physical_presence_events(self):
@@ -193,9 +237,10 @@ class CmisManagerTask(threading.Thread):
             pport = self.port_dict[lport].get('index')
             # A removal during the preceding hardware reads or inventory refresh
             # must be ordered with the proof write, not just the eligibility check.
-            with self._startup_pports_lock:
-                if boot_id and pport in self._startup_pports:
+            with self._adoption_lock:
+                if boot_id and self._startup_modules.get(pport) is not None:
                     status_table.set(lport, fvs)
+                    self._adoption_rows.setdefault(pport, set()).add((lport, self.get_asic_id(lport)))
                     return True
             reason = "startup module removed" if boot_id else "boot ID unavailable"
             self.log_notice("{}: not publishing adopted READY: {}".format(lport, reason))
@@ -448,6 +493,13 @@ class CmisManagerTask(threading.Thread):
             # decommission state machine.
             return
         self.decomm_pending_dict[physical_port_idx] = lport
+        with self._adoption_lock:
+            self._revoke_startup_modules((physical_port_idx,), self.xcvr_table_helper)
+        for sibling, info in self.port_dict.items():
+            if info.get('index') == physical_port_idx:
+                if sibling != lport and info.get('discovery_config') is not None:
+                    self.force_cmis_reinit(sibling)
+                info['discovery_config'] = None
         self.log_notice("{}: DECOMMISSION: setting decomm_pending for physical port "
                         "{}".format(lport, physical_port_idx))
 
@@ -1159,7 +1211,6 @@ class CmisManagerTask(threading.Thread):
             self.set_decomm_pending(lport)
 
         if self.is_decomm_lead_lport(lport):
-            port_info['discovery_config'] = None
             # Set all the DP lanes AppSel to unused(0) when non default app code needs to be configured
             self.port_dict[lport]['appl'] = appl = 0
             self.port_dict[lport]['host_lanes_mask'] = self.port_dict[lport]['max_host_lanes_mask']
@@ -1170,7 +1221,6 @@ class CmisManagerTask(threading.Thread):
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
             return False
         elif self.is_decomm_pending(lport):
-            port_info['discovery_config'] = None
             if self.is_decomm_failed(lport):
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)
                 decomm_status_str = "failed"
@@ -1254,16 +1304,17 @@ class CmisManagerTask(threading.Thread):
         config = (port_info.get('pport'), port_info.get('lanes'), port_info.get('speed'),
                   port_info.get('subport'), appl, host_lanes_mask, port_info.get('media_lanes_mask'))
         status = self.get_active_config_status(api, appl, host_lanes_mask)
-        restoring = self._is_reboot_restore(lport)
         reason = None
         if status == 'ConfigUndefined':
             if not self._boot_id:
                 reason = "boot ID unavailable"
-            elif not self._has_startup_module(port_info.get('index')):
-                reason = "module not present continuously since startup"
             elif retries or port_info.get('discovery_config', config) != config:
                 reason = "not initial discovery of the same datapath"
+            elif not self._matches_startup_module(port_info):
+                reason = "startup module identity unavailable or changed"
             else:
+                restoring = (self.is_warm_restart_for_lport(lport)
+                             or self.is_fast_reboot_enabled_for_lport(lport))
                 reason = self._default_datapath_rejection(lport, restoring)
         elif status != 'ConfigSuccess':
             reason = status or "selected lanes do not confirm the desired active application and configuration status"
@@ -1282,8 +1333,9 @@ class CmisManagerTask(threading.Thread):
 
         # Module precoding is applied at AP_CONF whenever the datapath is initialized. If the application
         # is already active (e.g. first rollout or a JSON change), re-initialize when the module value differs.
-        # Do not initiate reconfiguration solely for precoding during reboot restore.
-        if reason is None and not restoring and self.is_module_precoding_update_required(lport):
+        # A warm upgrade can change precoding; only fast reboot defers the mismatch check.
+        if (reason is None and not self.is_fast_reboot_enabled_for_lport(lport)
+                and self.is_module_precoding_update_required(lport)):
             reason = "module precoding update required"
 
         adopted = status == 'ConfigUndefined' and reason is None
@@ -1297,6 +1349,11 @@ class CmisManagerTask(threading.Thread):
             # the CMIS state remains unchanged during xcvrd restart
             self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
             self.post_port_info_after_power_up_to_db(api, lport)
+            if adopted and not self._matches_startup_module(port_info):
+                self.log_notice("{}: cannot revalidate startup module identity".format(lport))
+                self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
+                # Let queued presence events take precedence over a hardware write.
+                return False
             if not self.update_port_transceiver_status_table_sw_cmis_state(
                     lport, CMIS_STATE_READY, default_adopted=adopted):
                 return False
@@ -1592,8 +1649,8 @@ class CmisManagerTask(threading.Thread):
         sfp = self.port_obj_dict[pport]
         present = sfp.get_presence()
         if present is not True:
-            with self._startup_pports_lock:
-                self._startup_pports.discard(pport)
+            with self._adoption_lock:
+                self._revoke_startup_modules((pport,), self.xcvr_table_helper)
         if not present or pport in self._removed_pports:
             self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)

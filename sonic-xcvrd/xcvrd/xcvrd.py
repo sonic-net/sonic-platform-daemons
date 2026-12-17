@@ -354,7 +354,7 @@ class SfpStateUpdateTask(threading.Thread):
                     sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
                 events.append((pport, status))
         if events:
-            self.cmis_presence_callback(events)
+            self.cmis_presence_callback(events, self.port_mapping, self.xcvr_table_helper)
 
     def _owns_all_physical_ports(self, logical_port_name, physical_port_list):
         """Return whether this task is responsible for every physical port in physical_port_list"""
