@@ -1010,38 +1010,44 @@ mod tests {
     fn failed_fan_or_drawer_led_writes_are_retried_until_success() {
         struct Flaky {
             drawer_fails: bool,
-            fan_writes: usize,
-            drawer_writes: usize,
+            fan_writes: std::sync::atomic::AtomicUsize,
+            drawer_writes: std::sync::atomic::AtomicUsize,
         }
         impl PlatformApi for Flaky {
             fn get_fan_drawers(
-                &mut self,
+                &self,
                 _: FanDrawerInfoCols,
             ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
                 Ok(vec![drawer("drawer1")])
             }
-            fn get_fans(&mut self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
+            fn get_fans(&self, _: FanInfoCols, _: bool) -> Result<Vec<FanInfo>, PlatformError> {
                 Ok(vec![fan("fan1")])
             }
             fn set_fan_led(
-                &mut self,
+                &self,
                 _: &DeviceKey,
                 _: platform_api::LedColor,
             ) -> Result<Option<bool>, PlatformError> {
-                self.fan_writes += 1;
-                if !self.drawer_fails && self.fan_writes == 1 {
+                let w = self
+                    .fan_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if !self.drawer_fails && w == 1 {
                     Err(PlatformError::Backend("fan I/O error".into()))
                 } else {
                     Ok(Some(true))
                 }
             }
             fn set_fan_drawer_led(
-                &mut self,
+                &self,
                 _: &DeviceKey,
                 _: platform_api::LedColor,
             ) -> Result<Option<bool>, PlatformError> {
-                self.drawer_writes += 1;
-                if self.drawer_fails && self.drawer_writes == 1 {
+                let w = self
+                    .drawer_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if self.drawer_fails && w == 1 {
                     Err(PlatformError::Backend("drawer I/O error".into()))
                 } else {
                     Ok(Some(true))
@@ -1051,25 +1057,35 @@ mod tests {
         for drawer_fails in [false, true] {
             let mut platform = Flaky {
                 drawer_fails,
-                fan_writes: 0,
-                drawer_writes: 0,
+                fan_writes: std::sync::atomic::AtomicUsize::new(0),
+                drawer_writes: std::sync::atomic::AtomicUsize::new(0),
             };
             let db = MockDb::new(false);
             let mut updater = FanUpdater::new();
             for _ in 0..3 {
                 updater.update(&mut platform, &db.db, &|| false).unwrap();
             }
-            assert_eq!(platform.fan_writes, 2);
-            assert_eq!(platform.drawer_writes, 2);
+            assert_eq!(
+                platform
+                    .fan_writes
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+            assert_eq!(
+                platform
+                    .drawer_writes
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
         }
     }
 
     struct FakePlatform {
         drawers: Vec<FanDrawerInfo>,
         fans: Vec<FanInfo>,
-        drawer_led_reads: usize,
-        led_calls: std::cell::RefCell<Vec<(String, String)>>,
-        drawer_led_calls: std::cell::RefCell<Vec<(String, String)>>,
+        drawer_led_reads: std::sync::atomic::AtomicUsize,
+        led_calls: std::sync::Mutex<Vec<(String, String)>>,
+        drawer_led_calls: std::sync::Mutex<Vec<(String, String)>>,
         /// A platform with no software-controllable LED, which is what
         /// Mellanox reports for a virtual drawer.
         led_fails: bool,
@@ -1080,7 +1096,7 @@ mod tests {
 
     impl platform_api::PlatformApi for FakePlatform {
         fn get_chassis_info(
-            &mut self,
+            &self,
             _cols: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, PlatformError> {
             Ok(platform_api::ChassisInfo {
@@ -1092,23 +1108,24 @@ mod tests {
             })
         }
         fn get_thermals(
-            &mut self,
+            &self,
             _: platform_api::ThermalInfoCols,
             _: &[DeviceKey],
         ) -> Result<Vec<platform_api::ThermalInfo>, PlatformError> {
             Ok(Vec::new())
         }
         fn get_fan_drawers(
-            &mut self,
+            &self,
             cols: FanDrawerInfoCols,
         ) -> Result<Vec<FanDrawerInfo>, PlatformError> {
             if cols.bits() & FanDrawerInfoCols::STATUS_LED.bits() != 0 {
-                self.drawer_led_reads += 1;
+                self.drawer_led_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(self.drawers.clone())
         }
         fn get_fans(
-            &mut self,
+            &self,
             _cols: FanInfoCols,
             _absorb: bool,
         ) -> Result<Vec<FanInfo>, PlatformError> {
@@ -1118,12 +1135,13 @@ mod tests {
             Ok(self.fans.clone())
         }
         fn set_fan_led(
-            &mut self,
+            &self,
             fan: &DeviceKey,
             color: platform_api::LedColor,
         ) -> Result<Option<bool>, PlatformError> {
             self.led_calls
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((fan.to_string(), color.to_string()));
             if self.led_fails {
                 return Err(platform_api::PlatformError::NotSupported(
@@ -1133,12 +1151,13 @@ mod tests {
             Ok(Some(true))
         }
         fn set_fan_drawer_led(
-            &mut self,
+            &self,
             drawer: &DeviceKey,
             color: platform_api::LedColor,
         ) -> Result<Option<bool>, PlatformError> {
             self.drawer_led_calls
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((drawer.to_string(), color.to_string()));
             Ok(Some(true))
         }
@@ -1154,9 +1173,9 @@ mod tests {
         FakePlatform {
             drawers,
             fans,
-            drawer_led_reads: 0,
-            led_calls: std::cell::RefCell::new(Vec::new()),
-            drawer_led_calls: std::cell::RefCell::new(Vec::new()),
+            drawer_led_reads: std::sync::atomic::AtomicUsize::new(0),
+            led_calls: std::sync::Mutex::new(Vec::new()),
+            drawer_led_calls: std::sync::Mutex::new(Vec::new()),
             led_fails: false,
             fans_fail: false,
         }
@@ -1169,7 +1188,10 @@ mod tests {
         let mut p = platform(vec![drawer("drawer1")], vec![fan("fan1")]);
         for pass in 1..=3 {
             u.update(&mut p, &m.db, &never_stop).unwrap();
-            assert_eq!(p.drawer_led_reads, pass);
+            assert_eq!(
+                p.drawer_led_reads.load(std::sync::atomic::Ordering::SeqCst),
+                pass
+            );
         }
     }
 
@@ -1283,14 +1305,14 @@ mod tests {
         bad.status = false;
         let mut p = platform(vec![drawer("drawer1")], vec![bad]);
         u.update(&mut p, &m.db, &never_stop).unwrap();
-        let calls = p.led_calls.borrow().clone();
+        let calls = p.led_calls.lock().unwrap().clone();
         let fan = "fan_drawers[0]/fans[0]";
         assert!(
             calls.iter().any(|(f, c)| f == fan && c == "red"),
             "{calls:?}"
         );
         // And its drawer's, at the key the fan's row names as its parent.
-        let calls = p.drawer_led_calls.borrow().clone();
+        let calls = p.drawer_led_calls.lock().unwrap().clone();
         assert_eq!(
             calls,
             vec![("fan_drawers[0]".to_string(), "red".to_string())]
@@ -1405,7 +1427,8 @@ mod tests {
         );
         assert_eq!(
             p.led_calls
-                .borrow()
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(k, _)| k.as_str())
                 .collect::<Vec<_>>(),
@@ -1523,13 +1546,13 @@ mod tests {
         let mut p = platform(vec![drawer("drawer1")], vec![fan("fan1")]);
 
         u.update(&mut p, &m.db, &never_stop).unwrap();
-        let after_first = p.led_calls.borrow().len();
+        let after_first = p.led_calls.lock().unwrap().len();
         assert!(after_first > 0, "the first cycle initialises the LED");
 
         u.update(&mut p, &m.db, &never_stop).unwrap();
         u.update(&mut p, &m.db, &never_stop).unwrap();
         assert_eq!(
-            p.led_calls.borrow().len(),
+            p.led_calls.lock().unwrap().len(),
             after_first,
             "nothing changed, so nothing was written"
         );
@@ -1537,7 +1560,7 @@ mod tests {
         // Now break it.
         p.fans[0].status = false;
         u.update(&mut p, &m.db, &never_stop).unwrap();
-        let calls = p.led_calls.borrow().clone();
+        let calls = p.led_calls.lock().unwrap().clone();
         assert!(calls.len() > after_first, "the fault is a change");
         assert_eq!(calls.last().unwrap().1, "red");
     }
@@ -1552,7 +1575,7 @@ mod tests {
             let mut u = FanUpdater::new();
             let mut p = platform(vec![drawer("drawer1")], vec![fan("fan1")]);
             u.update(&mut p, &m.db, &never_stop).unwrap();
-            let baseline = p.led_calls.borrow().len();
+            let baseline = p.led_calls.lock().unwrap().len();
 
             match change {
                 "under" => p.fans[0].is_under_speed = Some(true),
@@ -1561,12 +1584,12 @@ mod tests {
             }
             u.update(&mut p, &m.db, &never_stop).unwrap();
             assert!(
-                p.led_calls.borrow().len() > baseline,
+                p.led_calls.lock().unwrap().len() > baseline,
                 "{change} should be a transition"
             );
 
             // And recovering is a transition too, not a silent return.
-            let after = p.led_calls.borrow().len();
+            let after = p.led_calls.lock().unwrap().len();
             match change {
                 "under" => p.fans[0].is_under_speed = Some(false),
                 "over" => p.fans[0].is_over_speed = Some(false),
@@ -1574,7 +1597,7 @@ mod tests {
             }
             u.update(&mut p, &m.db, &never_stop).unwrap();
             assert!(
-                p.led_calls.borrow().len() > after,
+                p.led_calls.lock().unwrap().len() > after,
                 "{change} recovery should be a transition"
             );
         }
