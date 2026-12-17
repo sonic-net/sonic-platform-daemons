@@ -56,12 +56,15 @@ class CmisManagerTask(threading.Thread):
         self.task_stopping_event = threading.Event()
         self.main_thread_stop_event = main_thread_stop_event
         self.port_dict = {}
+        self._startup_rows = {}
         for lport, asic_id in port_mapping.logical_to_asic.items():
             entry = {"asic_id": asic_id}
             pports = port_mapping.get_logical_to_physical(lport)
             if pports:
                 entry["index"] = pports[0]
-            if not pports or len(pports) != 1:
+            if pports and len(pports) == 1:
+                self._startup_rows.setdefault(pports[0], set()).add((lport, asic_id))
+            else:
                 entry['discovery_config'] = None
             self.port_dict[lport] = entry
         self.decomm_pending_dict = {}
@@ -75,7 +78,6 @@ class CmisManagerTask(threading.Thread):
         self._boot_id = self._read_boot_id()
         self._adoption_lock = threading.Lock()
         self._startup_modules = self._get_startup_modules()
-        self._adoption_rows = {}
         self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
         # Cache of gearbox line lanes dict, refreshed once per task_worker iteration.
         self._gearbox_lanes_dict = None
@@ -131,13 +133,14 @@ class CmisManagerTask(threading.Thread):
                 if device.get_presence() is True:
                     modules[pport] = None
                     if self._boot_id:
-                        modules[pport] = self._read_module_identity(device.get_xcvr_api())
+                        modules[pport] = self._read_module_identity(pport, device.get_xcvr_api())
             except (AttributeError, NotImplementedError, OSError, RuntimeError) as e:
                 self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, e))
         return modules
 
-    @staticmethod
-    def _read_module_identity(api):
+    def _read_module_identity(self, pport, api):
+        if not isinstance(api, CmisApi):
+            return None
         # Vendor API getters can cache static fields across a swap. Read OUI
         # through serial in one EEPROM operation, without using those getters.
         try:
@@ -149,6 +152,7 @@ class CmisManagerTask(threading.Thread):
             length = serial_offset + serial_field.get_size()
             data = eeprom.read_raw(offset, length, return_raw=True)
             if not isinstance(data, (bytes, bytearray)) or len(data) != length:
+                self.log_notice("Missing or incomplete CMIS identity read for physical port {}".format(pport))
                 return None
             oui = bytes(data[:oui_field.get_size()])
             serial = data[serial_offset:].decode('ascii').strip()
@@ -157,7 +161,8 @@ class CmisManagerTask(threading.Thread):
                     or not any(c.isalnum() and c != '0' for c in serial)):
                 return None
             return oui, serial
-        except (AttributeError, KeyError, NotImplementedError, OSError, RuntimeError, TypeError, ValueError):
+        except (AttributeError, KeyError, NotImplementedError, OSError, RuntimeError, TypeError, ValueError) as e:
+            self.log_notice("Cannot read CMIS identity for physical port {}: {}".format(pport, repr(e)))
             return None
 
     def _has_startup_module(self, pport):
@@ -169,11 +174,11 @@ class CmisManagerTask(threading.Thread):
         for pport in pports:
             self._startup_modules.pop(pport, None)
         for pport in pports:
-            # Include rows published before the SFP task caught up with a mapping change.
-            rows = self._adoption_rows.pop(pport, set())
+            # Only original rows can receive proof, even if the two tasks see breakout at different times.
+            rows = self._startup_rows.get(pport, set())
             if port_mapping is not None:
-                rows.update((lport, port_mapping.get_asic_id_for_logical_port(lport))
-                            for lport in port_mapping.get_physical_to_logical(pport) or ())
+                rows = rows | {(lport, port_mapping.get_asic_id_for_logical_port(lport))
+                               for lport in port_mapping.get_physical_to_logical(pport) or ()}
             for lport, asic_id in rows:
                 if asic_id is not None:
                     tables.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
@@ -184,7 +189,7 @@ class CmisManagerTask(threading.Thread):
             identity = self._startup_modules.get(pport)
         if identity is None:
             return False
-        if self._read_module_identity(port['api']) == identity:
+        if self._read_module_identity(pport, port['api']) == identity:
             return True
         with self._adoption_lock:
             self._revoke_startup_modules((pport,), self.xcvr_table_helper)
@@ -223,7 +228,8 @@ class CmisManagerTask(threading.Thread):
 
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
         """Publish the state and its adoption evidence together. Return whether the state was written."""
-        status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
+        asic_id = self.get_asic_id(lport)
+        status_table = self.xcvr_table_helper.get_status_sw_tbl(asic_id)
         if status_table is None:
             helper_logger.log_error("status_table is None while updating "
                                     "sw CMIS state for lport {}".format(lport))
@@ -238,9 +244,9 @@ class CmisManagerTask(threading.Thread):
             # A removal during the preceding hardware reads or inventory refresh
             # must be ordered with the proof write, not just the eligibility check.
             with self._adoption_lock:
-                if boot_id and self._startup_modules.get(pport) is not None:
+                if (boot_id and self._startup_modules.get(pport) is not None
+                        and (lport, asic_id) in self._startup_rows.get(pport, ())):
                     status_table.set(lport, fvs)
-                    self._adoption_rows.setdefault(pport, set()).add((lport, self.get_asic_id(lport)))
                     return True
             reason = "startup module removed" if boot_id else "boot ID unavailable"
             self.log_notice("{}: not publishing adopted READY: {}".format(lport, reason))
@@ -853,6 +859,10 @@ class CmisManagerTask(threading.Thread):
         if retries:
             self.port_dict[lport]['discovery_config'] = None
 
+    def _is_fast_restore(self, lport):
+        return (self.is_fast_reboot_enabled_for_lport(lport)
+                and self._has_startup_module(self.port_dict[lport].get('index')))
+
     def check_module_state(self, api, states):
         """
         Check if the CMIS module is in the specified state
@@ -1168,8 +1178,7 @@ class CmisManagerTask(threading.Thread):
         speed = port_info.get('speed')
         subport = port_info.get('subport')
         appl = port_info.get('appl', 0)
-        is_fast_reboot = (self._has_startup_module(port_info.get('index')) and
-                          self.is_fast_reboot_enabled_for_lport(lport))
+        is_fast_reboot = self._is_fast_restore(lport)
 
         self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
         if self.port_dict[lport]['appl'] is None:
@@ -1313,8 +1322,7 @@ class CmisManagerTask(threading.Thread):
             elif not self._matches_startup_module(port_info):
                 reason = "startup module identity unavailable or changed"
             else:
-                restoring = (self.is_warm_restart_for_lport(lport)
-                             or self.is_fast_reboot_enabled_for_lport(lport))
+                restoring = self.is_warm_restart_for_lport(lport) or self._is_fast_restore(lport)
                 reason = self._default_datapath_rejection(lport, restoring)
         elif status != 'ConfigSuccess':
             reason = status or "selected lanes do not confirm the desired active application and configuration status"
@@ -1333,8 +1341,8 @@ class CmisManagerTask(threading.Thread):
 
         # Module precoding is applied at AP_CONF whenever the datapath is initialized. If the application
         # is already active (e.g. first rollout or a JSON change), re-initialize when the module value differs.
-        # A warm upgrade can change precoding; only fast reboot defers the mismatch check.
-        if (reason is None and not self.is_fast_reboot_enabled_for_lport(lport)
+        # A warm upgrade can change precoding. Defer only while restoring a startup module on fast reboot.
+        if (reason is None and not self._is_fast_restore(lport)
                 and self.is_module_precoding_update_required(lport)):
             reason = "module precoding update required"
 
@@ -1350,21 +1358,19 @@ class CmisManagerTask(threading.Thread):
             self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
             self.post_port_info_after_power_up_to_db(api, lport)
             if adopted and not self._matches_startup_module(port_info):
-                self.log_notice("{}: cannot revalidate startup module identity".format(lport))
-                self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
-                # Let queued presence events take precedence over a hardware write.
+                reason = "cannot revalidate startup module identity"
+            else:
+                if self.update_port_transceiver_status_table_sw_cmis_state(
+                        lport, CMIS_STATE_READY, default_adopted=adopted):
+                    if adopted:
+                        port_info['discovery_config'] = config
+                        self.log_notice("{}: keeping active CMIS default datapath".format(lport))
+                    self.log_notice("{}: no CMIS application update required...READY".format(lport))
                 return False
-            if not self.update_port_transceiver_status_table_sw_cmis_state(
-                    lport, CMIS_STATE_READY, default_adopted=adopted):
-                return False
-            if adopted:
-                port_info['discovery_config'] = config
-                self.log_notice("{}: keeping active CMIS default datapath".format(lport))
-            self.log_notice("{}: no CMIS application update required...READY".format(lport))
-            return False
         self.log_notice("{}: force Datapath reinit: {}".format(lport, reason))
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
-        return True
+        # A removal queued during final validation must run before any hardware write.
+        return not adopted
 
     def handle_cmis_dp_deinit_state(self, lport):
         """
