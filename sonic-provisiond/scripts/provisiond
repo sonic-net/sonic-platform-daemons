@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+
+"""
+    provisiond
+    Module provisioning daemon for SONiC modular chassis.
+
+    Runs on the supervisor. Watches STATE_DB CHASSIS_MODULE_TABLE (populated by
+    chassisd) and calls provision_module() on any module whose oper_status
+    becomes ProvisionReady. Provisioning runs synchronously: the daemon blocks
+    while the platform provisions a module, and handles modules one at a time.
+
+    See doc/chassis/module-provisioning/chassis-linecard-provisioning-hld.md
+    in sonic-net/SONiC.
+"""
+
+try:
+    import os
+    import signal
+    import sys
+    import threading
+    import time
+
+    from sonic_py_common import daemon_base
+
+    if os.getenv("PROVISIOND_UNIT_TESTING") == "1":
+        from tests import mock_swsscommon as swsscommon
+        from tests.mock_module_base import ModuleBase
+    else:
+        from swsscommon import swsscommon
+        from sonic_platform_base.module_base import ModuleBase
+except ImportError as e:
+    raise ImportError(str(e) + " - required module not found")
+
+#
+# Constants ====================================================================
+#
+
+SIGNALS_TO_NAMES_DICT = dict((getattr(signal, n), n)
+                             for n in dir(signal) if n.startswith('SIG') and '_' not in n)
+
+SYSLOG_IDENTIFIER = "provisiond"
+
+CHASSIS_MODULE_INFO_TABLE = 'CHASSIS_MODULE_TABLE'
+CHASSIS_MODULE_INFO_OPERSTATUS_FIELD = 'oper_status'
+
+CHASSIS_CFG_TABLE = 'CHASSIS_MODULE'
+CHASSIS_MODULE_ADMIN_STATUS_FIELD = 'admin_status'
+
+SELECT_TIMEOUT_MSECS = 1000
+
+# Once provision_module() succeeds the platform is expected to move the module
+# out of ProvisionReady. chassisd republishes oper_status every 10s, so allow
+# generous slack before treating a module still in ProvisionReady as a failure.
+PROVISION_READY_GRACE_SECS = 300
+
+RETRY_BACKOFF_INITIAL_SECS = 60
+RETRY_BACKOFF_MAX_SECS = 3600
+MAX_PROVISION_ATTEMPTS = 5
+
+PROVISION_PENDING_WARN_SECS = 1800
+
+# Attempt history is kept while a module moves between these states, and
+# cleared once it reaches any other state.
+PROVISIONING_STATES = (ModuleBase.MODULE_STATUS_PROVISION_READY,
+                       ModuleBase.MODULE_STATUS_PROVISION_PENDING)
+
+CHASSIS_LOAD_ERROR = 1
+
+INVALID_SLOT = ModuleBase.MODULE_INVALID_SLOT
+INVALID_MODULE_INDEX = -1
+
+exit_code = 0
+
+#
+# Helper functions =============================================================
+#
+
+
+def get_chassis():
+    try:
+        import sonic_platform.platform
+        return sonic_platform.platform.Platform().get_chassis()
+    except Exception as e:
+        daemon_base.DaemonBase(SYSLOG_IDENTIFIER).log_error(
+            "Failed to load chassis due to {}".format(repr(e)))
+        sys.exit(CHASSIS_LOAD_ERROR)
+
+
+def try_get(callback, *args, default=None):
+    try:
+        ret = callback(*args)
+        if ret is None:
+            ret = default
+    except NotImplementedError:
+        ret = default
+    return ret
+
+
+class ModuleProvisionState(object):
+    """Per-module bookkeeping for provisioning attempts."""
+
+    def __init__(self):
+        self.oper_status = None
+        self.status_since = None
+        self.pending_warned = False
+        self.reset()
+
+    def reset(self):
+        self.attempts = 0
+        self.next_attempt_time = 0
+        # Set when provision_module() returned True; cleared once the outcome
+        # of that call is known.
+        self.provisioned_at = None
+        self.gave_up = False
+
+
+#
+# Provisioning logic ===========================================================
+#
+
+
+class ModuleProvisioner(object):
+
+    def __init__(self, chassis, logger, time_fn=time.monotonic):
+        self.chassis = chassis
+        self.logger = logger
+        self.time_fn = time_fn
+        self.modules = {}
+
+        config_db = daemon_base.db_connect("CONFIG_DB")
+        self.cfg_module_table = swsscommon.Table(config_db, CHASSIS_CFG_TABLE)
+
+    def get_admin_status(self, name):
+        fvs = self.cfg_module_table.get(name)
+        if isinstance(fvs, list) and fvs[0] is True:
+            return dict(fvs[-1]).get(CHASSIS_MODULE_ADMIN_STATUS_FIELD, 'up')
+        return 'up'
+
+    def update_status(self, name, oper_status):
+        """Record the latest oper_status published by chassisd for a module."""
+        state = self.modules.setdefault(name, ModuleProvisionState())
+        if oper_status == state.oper_status:
+            return
+
+        self.logger.log_info("{}: oper_status {} -> {}".format(name, state.oper_status, oper_status))
+        if oper_status not in PROVISIONING_STATES:
+            state.reset()
+        elif oper_status == ModuleBase.MODULE_STATUS_PROVISION_READY and state.provisioned_at is not None:
+            # A successful request was followed by a fall back to
+            # ProvisionReady (e.g. from ProvisionPending): count it as failed.
+            state.provisioned_at = None
+            self._schedule_retry(name, state, "fell back to {}".format(ModuleBase.MODULE_STATUS_PROVISION_READY))
+        state.oper_status = oper_status
+        state.status_since = self.time_fn()
+        state.pending_warned = False
+
+        if oper_status == ModuleBase.MODULE_STATUS_PROVISIONED:
+            self.logger.log_warning("{}: provisioned; a chassis reboot is required to bring it online".format(name))
+
+    def remove(self, name):
+        self.modules.pop(name, None)
+
+    def _schedule_retry(self, name, state, reason):
+        state.attempts += 1
+        if state.attempts >= MAX_PROVISION_ATTEMPTS:
+            state.gave_up = True
+            self.logger.log_error(
+                "{}: provisioning {} after {} attempts; giving up until the module leaves {}/{}".format(
+                    name, reason, state.attempts, *PROVISIONING_STATES))
+            return
+
+        delay = min(RETRY_BACKOFF_INITIAL_SECS * (2 ** (state.attempts - 1)), RETRY_BACKOFF_MAX_SECS)
+        state.next_attempt_time = self.time_fn() + delay
+        self.logger.log_warning("{}: provisioning {} (attempt {}/{}); retrying in {}s".format(
+            name, reason, state.attempts, MAX_PROVISION_ATTEMPTS, delay))
+
+    def _provision(self, name, state):
+        """Returns True if provision_module() was called."""
+        try:
+            module_index = try_get(self.chassis.get_module_index, name, default=INVALID_MODULE_INDEX)
+            module = self.chassis.get_module(module_index) if module_index >= 0 else None
+        except Exception as e:
+            self._schedule_retry(name, state, "module lookup raised {}".format(repr(e)))
+            return False
+        if module is None:
+            self.logger.log_error("{}: unable to resolve module; not provisioning".format(name))
+            state.gave_up = True
+            return False
+
+        self.logger.log_notice("{}: starting provisioning (attempt {}/{})".format(
+            name, state.attempts + 1, MAX_PROVISION_ATTEMPTS))
+        try:
+            result = module.provision_module()
+        except NotImplementedError:
+            self.logger.log_error("{}: platform reported {} but does not implement provision_module()".format(
+                name, ModuleBase.MODULE_STATUS_PROVISION_READY))
+            state.gave_up = True
+            return True
+        except Exception as e:
+            self._schedule_retry(name, state, "raised {}".format(repr(e)))
+            return True
+
+        if result:
+            state.provisioned_at = self.time_fn()
+            self.logger.log_notice("{}: provisioning request issued successfully".format(name))
+        else:
+            self._schedule_retry(name, state, "request failed")
+        return True
+
+    def process(self):
+        """
+        Act on the recorded module states. Blocks while a module provisions.
+
+        Returns:
+            bool: True if provision_module() was called, in which case the
+            caller should refresh module states before calling process() again.
+        """
+        for name, state in list(self.modules.items()):
+            now = self.time_fn()
+
+            if state.oper_status == ModuleBase.MODULE_STATUS_PROVISION_PENDING:
+                if not state.pending_warned and now - state.status_since >= PROVISION_PENDING_WARN_SECS:
+                    self.logger.log_warning("{}: has been {} for over {}s".format(
+                        name, ModuleBase.MODULE_STATUS_PROVISION_PENDING, PROVISION_PENDING_WARN_SECS))
+                    state.pending_warned = True
+                continue
+
+            if state.oper_status != ModuleBase.MODULE_STATUS_PROVISION_READY or state.gave_up:
+                continue
+
+            if state.provisioned_at is not None:
+                if now - state.provisioned_at < PROVISION_READY_GRACE_SECS:
+                    continue
+                state.provisioned_at = None
+                self._schedule_retry(name, state, "did not leave {} within {}s".format(
+                    ModuleBase.MODULE_STATUS_PROVISION_READY, PROVISION_READY_GRACE_SECS))
+                continue
+
+            if now < state.next_attempt_time:
+                continue
+
+            if self.get_admin_status(name) == 'down':
+                continue
+
+            if self._provision(name, state):
+                return True
+
+        return False
+
+
+#
+# Daemon =======================================================================
+#
+
+
+class ProvisiondDaemon(daemon_base.DaemonBase):
+
+    FATAL_SIGNALS = [signal.SIGINT, signal.SIGTERM]
+    NONFATAL_SIGNALS = [signal.SIGHUP]
+
+    def __init__(self, log_identifier, chassis):
+        super(ProvisiondDaemon, self).__init__(log_identifier)
+
+        self.stop = threading.Event()
+        self.chassis = chassis
+
+        for signum in self.FATAL_SIGNALS + self.NONFATAL_SIGNALS:
+            try:
+                signal.signal(signum, self.signal_handler)
+            except Exception as e:
+                self.log_error("Cannot register handler for {}: {}".format(signum, e))
+
+    def signal_handler(self, sig, frame):
+        global exit_code
+
+        if sig in self.FATAL_SIGNALS:
+            exit_code = 128 + sig
+            self.log_info("Caught signal '{}' - exiting...".format(SIGNALS_TO_NAMES_DICT[sig]))
+            self.stop.set()
+        elif sig in self.NONFATAL_SIGNALS:
+            self.log_info("Caught signal '{}' - ignoring...".format(SIGNALS_TO_NAMES_DICT[sig]))
+        else:
+            self.log_warning("Caught unhandled signal '{}' - ignoring...".format(SIGNALS_TO_NAMES_DICT[sig]))
+
+    def is_supervisor(self):
+        my_slot = try_get(self.chassis.get_my_slot, default=INVALID_SLOT)
+        supervisor_slot = try_get(self.chassis.get_supervisor_slot, default=INVALID_SLOT)
+        # ChassisBase returns (rather than raises) NotImplementedError here.
+        for slot in (my_slot, supervisor_slot):
+            if not isinstance(slot, int) or isinstance(slot, bool) or slot == INVALID_SLOT:
+                return False
+        return my_slot == supervisor_slot
+
+    @staticmethod
+    def read_events(sel, subscriber):
+        # chassisd rewrites every row each cycle, so only the newest event per
+        # module matters. One select() may not read the whole socket backlog
+        # (e.g. after a long provision_module() call), so keep reading until
+        # nothing is left before any module is acted on.
+        latest = {}
+        while True:
+            while True:
+                key, op, fvs = subscriber.pop()
+                if not key:
+                    break
+                latest[key] = (op, dict(fvs) if fvs else {})
+            if sel.select(0)[0] != swsscommon.Select.OBJECT:
+                break
+        return latest
+
+    @staticmethod
+    def apply_events(events, provisioner):
+        for key, (op, fvs) in events.items():
+            if op == 'DEL':
+                provisioner.remove(key)
+            elif op == 'SET' and CHASSIS_MODULE_INFO_OPERSTATUS_FIELD in fvs:
+                provisioner.update_status(key, fvs[CHASSIS_MODULE_INFO_OPERSTATUS_FIELD])
+
+    def run(self):
+        self.log_info("Starting up...")
+
+        if not self.is_supervisor():
+            self.log_info("Not running on the supervisor; nothing to do")
+            return
+
+        provisioner = ModuleProvisioner(self.chassis, self)
+
+        state_db = daemon_base.db_connect("STATE_DB")
+        sel = swsscommon.Select()
+        subscriber = swsscommon.SubscriberStateTable(state_db, CHASSIS_MODULE_INFO_TABLE)
+        sel.addSelectable(subscriber)
+
+        self.log_info("Start daemon main loop")
+        while not self.stop.is_set():
+            state, _ = sel.select(SELECT_TIMEOUT_MSECS)
+            if state == swsscommon.Select.TIMEOUT:
+                continue
+            if state != swsscommon.Select.OBJECT:
+                self.log_warning("sel.select() returned unexpected state {}".format(state))
+                continue
+
+            self.apply_events(self.read_events(sel, subscriber), provisioner)
+            # Updates published while provision_module() blocked are read and
+            # applied on the next pass, so other modules' statuses are never
+            # stale when process() acts on them.
+            provisioner.process()
+
+        self.log_info("Shutting down...")
+
+
+#
+# Main =========================================================================
+#
+
+
+def main():
+    provisiond = ProvisiondDaemon(SYSLOG_IDENTIFIER, get_chassis())
+    provisiond.run()
+    sys.exit(exit_code)
+
+
+if __name__ == '__main__':
+    main()

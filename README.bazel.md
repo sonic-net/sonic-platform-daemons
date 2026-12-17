@@ -22,7 +22,7 @@ The reusable production module declares distribution requirements and leaves app
 cd tests/bazel
 bazel test //:chassisd_test //:ledd_test //:pcied_test //:psud_test \
   //:syseepromd_test //:thermalctld_test //:xcvrd_test //:ycabled_test \
-  //:sensormond_test //:stormond_test //:bmcctld_test //:installed_runtime_test \
+  //:sensormond_test //:stormond_test //:bmcctld_test //:provisiond_test //:installed_runtime_test \
   --local_test_jobs=1
 ```
 
