@@ -3413,6 +3413,20 @@ class TestXcvrdScript(object):
         if not task._boot_id:
             task.log_error.assert_called_once()
 
+    @pytest.mark.parametrize("state, ends", [
+        (CMIS_STATE_DP_DEINIT, True), (CMIS_STATE_REMOVED, True), (CMIS_STATE_FAILED, True),
+        (CMIS_STATE_INSERTED, False), (CMIS_STATE_DP_PRE_INIT_CHECK, False), (CMIS_STATE_READY, False),
+    ])
+    def test_CmisManagerTask_state_write_ends_discovery(self, default_datapath, state, ends):
+        task, _, _ = default_datapath
+        task.xcvr_table_helper.get_status_sw_tbl.return_value = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        del task.update_port_transceiver_status_table_sw_cmis_state
+        assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
+        config = task.port_dict['Ethernet0']['discovery_config']
+        assert config is not None
+        task.update_port_transceiver_status_table_sw_cmis_state('Ethernet0', state)
+        assert task.port_dict['Ethernet0']['discovery_config'] == (None if ends else config)
+
     @patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value='asic1'))
     def test_CmisManagerTask_is_fast_reboot_enabled_for_lport(self):
@@ -4497,6 +4511,8 @@ class TestXcvrdScript(object):
     def test_CmisManagerTask_default_datapath_not_restored_after_port_change(self, default_datapath, event):
         task, api, _ = default_datapath
         task.is_fast_reboot_enabled_for_lport.return_value = True
+        task.xcvr_table_helper.get_status_sw_tbl.return_value = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        del task.update_port_transceiver_status_table_sw_cmis_state  # REMOVED write ends discovery
         if event == 'removal':
             assert not task.handle_cmis_dp_pre_init_check_state('Ethernet0')
             task.on_port_update_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_DEL, {},

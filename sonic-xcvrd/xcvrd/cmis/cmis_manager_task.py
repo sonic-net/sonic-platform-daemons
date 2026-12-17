@@ -216,7 +216,6 @@ class CmisManagerTask(threading.Thread):
                 self.decomm_pending_dict.pop(pport, None)
                 for lport, info in self.port_dict.items():
                     if info.get('index') == pport:
-                        info['discovery_config'] = None
                         info['forced_tx_disabled'] = False
                         info.pop('laser_freq', None)
                         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
@@ -228,6 +227,8 @@ class CmisManagerTask(threading.Thread):
 
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
         """Publish the state and its adoption evidence together. Return whether the state was written."""
+        if cmis_state_to_set in self._DISCOVERY_ENDING_STATES:
+            self._end_discovery(lport)
         asic_id = self.get_asic_id(lport)
         status_table = self.xcvr_table_helper.get_status_sw_tbl(asic_id)
         if status_table is None:
@@ -290,7 +291,7 @@ class CmisManagerTask(threading.Thread):
                                          "forced_tx_disabled": False, "discovery_config": None}
             if pport >= 0:
                 if self.port_dict[lport].get('index') != pport:
-                    self.port_dict[lport]['discovery_config'] = None
+                    self._end_discovery(lport)
                 self.port_dict[lport]['index'] = pport
             if 'speed' in port_change_event.port_dict and port_change_event.port_dict['speed'] != 'N/A':
                 self.port_dict[lport]['speed'] = port_change_event.port_dict['speed']
@@ -343,7 +344,6 @@ class CmisManagerTask(threading.Thread):
             # set SW_CMIS_STATE to REMOVED. Additionally, for DEL EVENTS from CONFIG_DB due to DPB,
             # remove the lport from port_dict.
             if lport in self.port_dict:
-                self.port_dict[lport]['discovery_config'] = None
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
                 if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
                     self.clear_decomm_pending(lport)
@@ -505,7 +505,7 @@ class CmisManagerTask(threading.Thread):
             if info.get('index') == physical_port_idx:
                 if sibling != lport and info.get('discovery_config') is not None:
                     self.force_cmis_reinit(sibling)
-                info['discovery_config'] = None
+                self._end_discovery(sibling)
         self.log_notice("{}: DECOMMISSION: setting decomm_pending for physical port "
                         "{}".format(lport, physical_port_idx))
 
@@ -857,6 +857,15 @@ class CmisManagerTask(threading.Thread):
         self.port_dict[lport]['cmis_retries'] = retries
         self.port_dict[lport]['cmis_expired'] = None # No expiration
         if retries:
+            self._end_discovery(lport)
+
+    # These states mean xcvrd reset or lost the datapath. A later check must not
+    # treat the port as its original startup discovery.
+    _DISCOVERY_ENDING_STATES = (CMIS_STATE_DP_DEINIT, CMIS_STATE_REMOVED, CMIS_STATE_FAILED)
+
+    def _end_discovery(self, lport):
+        """Make lport permanently ineligible for default adoption in this daemon lifetime."""
+        if lport in self.port_dict:
             self.port_dict[lport]['discovery_config'] = None
 
     def _is_fast_restore(self, lport):
@@ -1244,7 +1253,7 @@ class CmisManagerTask(threading.Thread):
             if is_fast_reboot and self.check_datapath_state(api, host_lanes_mask, ['DataPathActivated']):
                 self.log_notice("{} Skip datapath re-init in fast-reboot".format(lport))
             else:
-                port_info['discovery_config'] = None
+                self._end_discovery(lport)
                 self.log_notice("{} DEINIT datapath".format(lport))
                 api.set_datapath_deinit(host_lanes_mask)
                 self.log_notice("{} Forcing Tx laser OFF".format(lport))
@@ -1286,7 +1295,6 @@ class CmisManagerTask(threading.Thread):
 
         if self.port_dict[lport].get('forced_tx_disabled', False):
             # Ensure that Tx is OFF
-            port_info['discovery_config'] = None
             # Transceiver will remain in DataPathDeactivated state while it is in Low Power Mode (even if Tx is disabled)
             # Transceiver will enter DataPathInitialized state if Tx was disabled after CMIS initialization was completed
             if not self.check_datapath_state(api, host_lanes_mask, ['DataPathDeactivated', 'DataPathInitialized']):
@@ -1347,7 +1355,7 @@ class CmisManagerTask(threading.Thread):
             reason = "module precoding update required"
 
         adopted = status == 'ConfigUndefined' and reason is None
-        port_info['discovery_config'] = None
+        self._end_discovery(lport)
         if reason is None:
             # No application updates
             # As part of xcvrd restart, the TRANSCEIVER_INFO table is deleted and
@@ -1533,7 +1541,8 @@ class CmisManagerTask(threading.Thread):
                                     lport, module_precoding))
 
                 # D.1.3 Software Configuration and Initialization
-                port_info['discovery_config'] = None
+                # After a host Apply, only ConfigSuccess can confirm the datapath.
+                self._end_discovery(lport)
                 api.set_application(host_lanes_mask, appl, ec)
                 if not api.scs_apply_datapath_init(host_lanes_mask):
                     self.log_notice("{}: unable to set application and stage DP init".format(lport))
@@ -1658,7 +1667,6 @@ class CmisManagerTask(threading.Thread):
             with self._adoption_lock:
                 self._revoke_startup_modules((pport,), self.xcvr_table_helper)
         if not present or pport in self._removed_pports:
-            self.port_dict[lport]['discovery_config'] = None
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
         try:
