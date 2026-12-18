@@ -6,12 +6,16 @@
 """
 
 try:
+    import queue
+    import struct
     import threading
     import time
     import datetime
+    import uuid
     from swsscommon import swsscommon
     from sonic_py_common import syslogger, daemon_base
     from sonic_platform_base.sonic_xcvr.api.public.c_cmis import CmisApi
+    from sonic_platform_base.sonic_xcvr.fields import consts as xcvr_fields
 
     from ..xcvrd_utilities import common
     from ..xcvrd_utilities.common import (
@@ -36,11 +40,17 @@ SYSLOG_IDENTIFIER_CMIS = "CmisManagerTask"
 # Global logger instance
 helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER_CMIS, enable_runtime_config=True)
 
+class ModuleLifetimeEnded(Exception):
+    """A CMIS write was refused because the SFP task reported the end of the module lifetime."""
+
 # Thread wrapper class for CMIS transceiver management
 
 class CmisManagerTask(threading.Thread):
 
     CMIS_MAX_RETRIES     = 3
+    # After a confirmed insertion, wait this long for a readable xcvr API before skipping CMIS.
+    # It covers two of the SFP task's 60 s EEPROM retries, so CMIS does not give up before them.
+    CMIS_API_READY_TIMEOUT_SECS = 130
     CMIS_DEF_EXPIRED     = 60 # seconds, default expiration time
     CMIS_MODULE_TYPES    = ['QSFP-DD', 'QSFP_DD', 'OSFP', 'OSFP-8X', 'QSFP+C', 'CPO']
     CMIS_MAX_HOST_LANES    = 8
@@ -53,22 +63,43 @@ class CmisManagerTask(threading.Thread):
         self.task_stopping_event = threading.Event()
         self.main_thread_stop_event = main_thread_stop_event
         self.port_dict = {}
+        self._startup_rows = {}
         for lport, asic_id in port_mapping.logical_to_asic.items():
             entry = {"asic_id": asic_id}
             pports = port_mapping.get_logical_to_physical(lport)
             if pports:
                 entry["index"] = pports[0]
+            if pports and len(pports) == 1:
+                self._startup_rows.setdefault(pports[0], set()).add((lport, asic_id))
+            else:
+                entry['discovery_config'] = None
             self.port_dict[lport] = entry
         self.decomm_pending_dict = {}
+        self._physical_presence_events = queue.SimpleQueue()
+        # Physical port -> count of lifetime ends reported by the SFP task. A cage stays
+        # blocked from hardware writes until the CMIS worker handles its matching insertion.
+        self._lifetime_ends = {}
+        self._write_gates = {}
+        # Cages whose decoder eviction waits for the write in progress on them.
+        self._pending_evictions = set()
+        # Cages seen empty without a later lifetime end. A first-sample insertion of such a
+        # cage, raw or soaked, is a new lifetime rather than inventory.
+        self._absences = set()
         self.isPortInitDone = False
         self.isPortConfigDone = False
         self.skip_cmis_mgr = skip_cmis_mgr
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
+        self._boot_id = self._read_boot_id()
+        self._adoption_lock = threading.Lock()
+        self._startup_modules = self._get_startup_modules()
         self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
         # Cache of gearbox line lanes dict, refreshed once per task_worker iteration.
         self._gearbox_lanes_dict = None
         self.fast_reboot_status = self.initialize_fast_reboot_status()
+        self.warm_restart_status = {
+            ns: bool(common.is_syncd_warm_restore_complete(ns)) for ns in self.namespaces
+        }
 
     def initialize_fast_reboot_status(self):
         fast_reboot_status = {}
@@ -93,15 +124,304 @@ class CmisManagerTask(threading.Thread):
         namespace = common.get_namespace_from_asic_id(asic_id) if asic_id >= 0 else ''
         return self.fast_reboot_status.get(namespace, False)
 
-    def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set):
-        status_table = self.xcvr_table_helper.get_status_sw_tbl(self.get_asic_id(lport))
+    def is_warm_restart_for_lport(self, lport):
+        asic_id = self.get_asic_id(lport)
+        namespace = common.get_namespace_from_asic_id(asic_id) if asic_id >= 0 else ''
+        return self.warm_restart_status.get(namespace, False)
+
+    def _read_boot_id(self):
+        try:
+            with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
+                text = f.read().strip()
+            boot = uuid.UUID(text)
+            if not boot.int or str(boot) != text:
+                raise ValueError("not a canonical nonzero boot UUID")
+            return text
+        except (OSError, ValueError) as e:
+            self.log_error("Cannot verify boot ID; disabling CMIS default adoption: {}".format(e))
+            return None
+
+    def _get_startup_modules(self):
+        modules = {}
+        for pport, device in self.port_obj_dict.items():
+            try:
+                present = device.get_presence() is True
+            except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                    TypeError, ValueError) as e:
+                self.log_notice("Cannot read startup presence on physical port {}: {}".format(pport, repr(e)))
+                continue
+            if present:
+                # Fast restore needs the identity even when adoption has no boot ID.
+                modules[pport] = self._probe_identity(pport)
+            else:
+                self._absences.add(pport)
+        return modules
+
+    def _probe_identity(self, pport):
+        """Read the module identity through the cage's current xcvr API."""
+        try:
+            return self._read_module_identity(pport, self.port_obj_dict[pport].get_xcvr_api())
+        # Platform API factories can raise decode, parse or short-read errors for one cage.
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                TypeError, ValueError) as e:
+            self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, repr(e)))
+            return None
+
+    def _remove_xcvr_api(self, pport):
+        try:
+            self.port_obj_dict[pport].remove_xcvr_api()
+        except (AttributeError, NotImplementedError) as e:
+            self.log_error("Failed to remove xcvr api for physical port {}: {}".format(pport, e))
+
+    def evict_xcvr_api(self, pport, defer=True):
+        """Drop the cached decoder so the next get_xcvr_api() decodes the current module.
+
+        Never waits. If a write is in progress on the cage, return False. With defer, the writer
+        evicts when it ends; it is the CMIS worker, so this is before it can release the cage.
+        Without defer, the caller must not use the cage's decoder and retries later.
+        """
+        with self._adoption_lock:
+            gate = self._write_gate(pport)
+            if not gate.acquire(blocking=False):
+                if defer:
+                    self._pending_evictions.add(pport)
+                return False
+            try:
+                self._pending_evictions.discard(pport)
+                self._remove_xcvr_api(pport)
+            finally:
+                gate.release()
+        return True
+
+    def _read_module_identity(self, pport, api):
+        if not isinstance(api, CmisApi):
+            return None
+        # Vendor API getters can cache static fields across a swap. Read OUI
+        # through serial in one EEPROM operation, without using those getters.
+        try:
+            eeprom = api.xcvr_eeprom
+            oui_field = eeprom.mem_map.get_field(xcvr_fields.VENDOR_OUI_FIELD)
+            serial_field = eeprom.mem_map.get_field(xcvr_fields.VENDOR_SERIAL_NO_FIELD)
+            offset = oui_field.get_offset()
+            serial_offset = serial_field.get_offset() - offset
+            length = serial_offset + serial_field.get_size()
+            data = eeprom.read_raw(offset, length, return_raw=True)
+            if not isinstance(data, (bytes, bytearray)) or len(data) != length:
+                self.log_notice("Missing or incomplete CMIS identity read for physical port {}".format(pport))
+                return None
+            oui = bytes(data[:oui_field.get_size()])
+            serial = data[serial_offset:].decode('ascii').strip()
+            if (len(oui) != 3 or oui in (b'\x00' * 3, b'\xff' * 3) or not serial.isprintable()
+                    or serial.upper() in ('N/A', 'NA', 'NONE', 'UNKNOWN')
+                    or not any(c.isalnum() and c != '0' for c in serial)):
+                return None
+            return oui, serial
+        # The optoe reader raises IndexError when the page-select byte is missing.
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                TypeError, ValueError) as e:
+            self.log_notice("Cannot read CMIS identity for physical port {}: {}".format(pport, repr(e)))
+            return None
+
+    def _revoke_startup_modules(self, pports, tables, port_mapping=None):
+        # Caller holds the publication lock and supplies its own Redis connection.
+        for pport in pports:
+            self._startup_modules.pop(pport, None)
+        for pport in pports:
+            # Only original rows can receive proof, even if the two tasks see breakout at different times.
+            rows = self._startup_rows.get(pport, set())
+            if port_mapping is not None:
+                rows = rows | {(lport, port_mapping.get_asic_id_for_logical_port(lport))
+                               for lport in port_mapping.get_physical_to_logical(pport) or ()}
+            for lport, asic_id in rows:
+                if asic_id is not None:
+                    tables.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
+
+    def _matches_startup_module(self, lport):
+        port = self.port_dict[lport]
+        pport = port.get('index')
+        with self._adoption_lock:
+            identity = self._startup_modules.get(pport)
+        if identity is None:
+            return False
+        if self._read_module_identity(pport, port['api']) == identity:
+            return True
+        self._end_startup_module(pport, lport)
+        # The cached decoder can belong to the previous module. Retry this step with a new one.
+        # This worker is the only writer: the gate is held at most for another eviction.
+        with self._write_gate(pport):
+            self._remove_xcvr_api(pport)
+        raise ModuleLifetimeEnded(lport)
+
+    def _end_startup_module(self, pport, keep=None):
+        """Revoke the cage's startup proof and restart its adopted ports other than keep."""
+        with self._adoption_lock:
+            self._revoke_startup_modules((pport,), self.xcvr_table_helper)
+        for lport, info in self.port_dict.items():
+            if info.get('index') == pport:
+                if lport != keep and info.get('discovery_config') is not None:
+                    self.force_cmis_reinit(lport)
+                self._end_discovery(lport)
+
+    def revoke_absent_startup_modules(self, pports, port_mapping, tables):
+        """Revoke proof for cages another task observed empty; the CMIS worker restarts adopted ports."""
+        with self._adoption_lock:
+            self._record_absences(pports)
+            absent = [p for p in pports if p in self._startup_modules]
+            self._revoke_startup_modules(absent, tables, port_mapping)
+            for pport in absent:
+                # No REMOVED latch: the module may already be back without a platform edge.
+                self._physical_presence_events.put((pport, None, None))
+
+    def _record_absences(self, pports):
+        # Caller holds the publication lock.
+        self._absences.update(pports)
+
+    def _changed_startup_modules(self, pports):
+        """Return the startup cages in pports whose fresh identity differs. Reads hardware; no lock held."""
+        with self._adoption_lock:
+            startup = {pport: self._startup_modules.get(pport) for pport in pports}
+        return {pport for pport, identity in startup.items()
+                if identity is not None and self._probe_identity(pport) != identity}
+
+    def end_changed_startup_modules(self, pports, port_mapping, tables):
+        """Before the SFP task reads startup inventory, evict decoders of modules changed since the probe."""
+        changed = self._changed_startup_modules(pports)
+        for pport in sorted(changed):
+            self.log_notice("Physical port {}: module changed since startup".format(pport))
+            # Before the polling loop: wait for at most the write in progress on this cage.
+            with self._write_gate(pport):
+                self._remove_xcvr_api(pport)
+        with self._adoption_lock:
+            changed = {p for p in changed if p in self._startup_modules}
+            self._revoke_startup_modules(changed, tables, port_mapping)
+            for pport in sorted(changed):
+                # No lifetime end: there may be no later platform edge. Restart adopted ports.
+                self._physical_presence_events.put((pport, None, None))
+        return changed
+
+    def on_physical_presence_events(self, events, port_mapping, tables, inventory=None, soaked=None):
+        """Revoke proof and block the cage for the batch, then hand off state changes to the CMIS thread.
+
+        inventory holds the first platform sample's raw insertions; one after a recorded absence is a
+        new lifetime. soaked holds matured insertions without a lifetime end, i.e. that inventory; one
+        after an absence seen during its soak, or with a changed startup identity, is a new lifetime.
+        Return the cages whose lifetime ended. The SFP task evicts their decoders before it reports
+        the insertion that releases them.
+        """
+        removed = {pport for pport, status in events if status == sfp_status_helper.SFP_STATUS_REMOVED}
+        soaked = set(soaked or ())
+        # Fresh read on the SFP thread, after the insert soak and before it reads the inventory.
+        changed = self._changed_startup_modules(soaked)
+        with self._adoption_lock:
+            gaps = set(inventory or ()) & self._absences
+            changed = {p for p in changed if p in self._startup_modules} | (soaked & self._absences)
+            changed -= set(self._lifetime_ends)
+            for pport in sorted(changed):
+                self.log_notice("Physical port {}: module changed since startup".format(pport))
+            ended = removed | gaps | changed
+            self._absences -= ended
+            # Block CMIS writes for the whole batch before proof cleanup can wait on Redis.
+            for pport in ended:
+                self._lifetime_ends[pport] = self._lifetime_ends.get(pport, 0) + 1
+            self._revoke_startup_modules(ended, tables, port_mapping)
+            for pport in sorted(gaps | changed):
+                self._physical_presence_events.put(
+                    (pport, sfp_status_helper.SFP_STATUS_REMOVED, self._lifetime_ends[pport]))
+            for pport, status in events:
+                # An insertion releases only the lifetime end it follows, not a newer removal.
+                self._physical_presence_events.put((pport, status, self._lifetime_ends.get(pport)))
+        # A write admitted before the block may still be in progress. Do not wait for it here:
+        # the poller must see other cages. Decoder eviction for this cage waits for that write.
+        return ended
+
+    def _lifetime_ended(self, lport):
+        """Return whether the SFP task reported a lifetime end that the CMIS worker has not released."""
+        if self.port_dict[lport].get('index') in self._lifetime_ends:
+            self.log_notice("{}: module lifetime ended, skipping hardware update".format(lport))
+            return True
+        return False
+
+    def _write_gate(self, pport):
+        return self._write_gates.setdefault(pport, threading.Lock())
+
+    def _write(self, lport, write, *args, **kwargs):
+        """Do one CMIS write unless the module lifetime ended. Only the cage gate is held over the write."""
+        pport = self.port_dict[lport].get('index')
+        gate = self._write_gate(pport)
+        gate.acquire()
+        try:
+            if self._lifetime_ended(lport):
+                raise ModuleLifetimeEnded(lport)
+            return write(*args, **kwargs)
+        finally:
+            # Release under the publication lock so a deferred eviction cannot be missed.
+            with self._adoption_lock:
+                try:
+                    if pport in self._pending_evictions:
+                        self._pending_evictions.discard(pport)
+                        self._remove_xcvr_api(pport)
+                finally:
+                    gate.release()
+
+    def _handle_physical_presence_events(self):
+        # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.
+        # Only the owning platform event task can establish a new module lifetime.
+        while True:
+            try:
+                pport, status, ends = self._physical_presence_events.get_nowait()
+            except queue.Empty:
+                return
+            if status is None:
+                self._end_startup_module(pport)
+            elif status == sfp_status_helper.SFP_STATUS_REMOVED:
+                self.decomm_pending_dict.pop(pport, None)
+                for lport, info in self.port_dict.items():
+                    if info.get('index') == pport:
+                        info['forced_tx_disabled'] = False
+                        info.pop('laser_freq', None)
+                        self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
+            elif status == sfp_status_helper.SFP_STATUS_INSERTED and ends is not None:
+                with self._adoption_lock:
+                    if self._lifetime_ends.get(pport) != ends:
+                        continue
+                    del self._lifetime_ends[pport]
+                deadline = time.monotonic() + self.CMIS_API_READY_TIMEOUT_SECS
+                for lport, info in self.port_dict.items():
+                    if info.get('index') == pport:
+                        # The new module's EEPROM can still be unreadable, and an unchanged
+                        # TRANSCEIVER_INFO SET is filtered as a duplicate. Retry the API here.
+                        info['api_deadline'] = deadline
+                        self.force_cmis_reinit(lport)
+
+    def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
+        """Publish the state and its adoption evidence together. Return whether the state was written."""
+        if cmis_state_to_set in self._DISCOVERY_ENDING_STATES:
+            self._end_discovery(lport)
+        asic_id = self.get_asic_id(lport)
+        status_table = self.xcvr_table_helper.get_status_sw_tbl(asic_id)
         if status_table is None:
             helper_logger.log_error("status_table is None while updating "
                                     "sw CMIS state for lport {}".format(lport))
-            return
+            return False
 
-        fvs = swsscommon.FieldValuePairs([('cmis_state', cmis_state_to_set)])
+        publish_adoption = default_adopted and cmis_state_to_set == CMIS_STATE_READY
+        boot_id = self._boot_id if publish_adoption else ''
+        fvs = swsscommon.FieldValuePairs([('cmis_state', cmis_state_to_set),
+                                          (common.CMIS_DEFAULT_ADOPTED_BOOT_ID, boot_id or '')])
+        if publish_adoption:
+            pport = self.port_dict[lport].get('index')
+            # A removal during the preceding hardware reads or inventory refresh
+            # must be ordered with the proof write, not just the eligibility check.
+            with self._adoption_lock:
+                if (boot_id and self._startup_modules.get(pport) is not None
+                        and (lport, asic_id) in self._startup_rows.get(pport, ())):
+                    status_table.set(lport, fvs)
+                    return True
+            reason = "startup module removed" if boot_id else "boot ID unavailable"
+            self.log_notice("{}: not publishing adopted READY: {}".format(lport, reason))
+            return False
         status_table.set(lport, fvs)
+        return True
 
     def on_port_update_event(self, port_change_event):
         if port_change_event.event_type not in [port_change_event.PORT_SET, port_change_event.PORT_DEL]:
@@ -135,9 +455,11 @@ class CmisManagerTask(threading.Thread):
 
         if port_change_event.event_type == port_change_event.PORT_SET:
             if lport not in self.port_dict:
-                self.port_dict[lport] = {"asic_id": port_change_event.asic_id,
-                                         "forced_tx_disabled": False}
+                self.port_dict[lport] = {"asic_id": port_change_event.asic_id, "index": owner_pport,
+                                         "forced_tx_disabled": False, "discovery_config": None}
             if pport >= 0:
+                if self.port_dict[lport].get('index') != pport:
+                    self._end_discovery(lport)
                 self.port_dict[lport]['index'] = pport
             if 'speed' in port_change_event.port_dict and port_change_event.port_dict['speed'] != 'N/A':
                 self.port_dict[lport]['speed'] = port_change_event.port_dict['speed']
@@ -191,10 +513,9 @@ class CmisManagerTask(threading.Thread):
             # remove the lport from port_dict.
             if lport in self.port_dict:
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
-
-            if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
-                self.clear_decomm_pending(lport)
-                self.port_dict.pop(lport)
+                if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
+                    self.clear_decomm_pending(lport)
+                    self.port_dict.pop(lport)
 
     def get_cmis_dp_init_duration_secs(self, api):
         return api.get_datapath_init_duration()/1000
@@ -346,6 +667,7 @@ class CmisManagerTask(threading.Thread):
             # decommission state machine.
             return
         self.decomm_pending_dict[physical_port_idx] = lport
+        self._end_startup_module(physical_port_idx, lport)
         self.log_notice("{}: DECOMMISSION: setting decomm_pending for physical port "
                         "{}".format(lport, physical_port_idx))
 
@@ -544,58 +866,97 @@ class CmisManagerTask(threading.Thread):
 
         return False
 
-    def is_cmis_application_update_required(self, api, app_new, host_lanes_mask):
-        """
-        Check if the CMIS application update is required
+    def get_active_config_status(self, api, app_new, host_lanes_mask):
+        """Return the common ConfigStatus only for activated lanes staged for the desired application."""
+        if api.is_flat_memory() or app_new <= 0 or not 0 < host_lanes_mask < (1 << self.CMIS_MAX_HOST_LANES):
+            self.log_error("Invalid CMIS application {} or lane mask {:#x} for paged module".format(
+                app_new, host_lanes_mask))
+            return None
+        lanes = [lane for lane in range(self.CMIS_MAX_HOST_LANES) if (1 << lane) & host_lanes_mask]
+        if any(api.get_application(lane) != app_new for lane in lanes):
+            return None
+        dp = api.get_datapath_state()
+        status = api.get_config_datapath_hostlane_status()
+        if not isinstance(dp, dict) or not isinstance(status, dict):
+            return None
+        first_status = status.get('ConfigStatusLane{}'.format(lanes[0] + 1))
+        if all(dp.get('DP{}State'.format(i + 1)) == 'DataPathActivated' and
+               status.get('ConfigStatusLane{}'.format(i + 1)) == first_status for i in lanes):
+            return first_status
+        return None
 
-        Args:
-            api:
-                XcvrApi object
-            app_new:
-                Integer, the transceiver-specific application code for the new application
-            host_lanes_mask:
-                Integer, a bitmask of the lanes on the host side
-                e.g. 0x5 for lane 0 and lane 2.
+    def _default_datapath_rejection(self, lport, restoring):
+        """Return why the verified default cannot be kept, or None if it can."""
+        port = self.port_dict[lport]
+        api = port['api']
+        mask = port['host_lanes_mask']
+        if port.get('admin_status') != 'up' or port.get('host_tx_ready') != 'true':
+            return "port admin or host TX is not ready"
+        if self.is_decomm_pending(lport):
+            return "decommission is pending"
+        try:
+            major, minor = api.get_cmis_rev().split('.')
+            if major != '5' or not minor.isdecimal():
+                return "unsupported CMIS revision"
+            if not self.check_module_state(api, ['ModuleReady']):
+                return "module is not ready"
 
-        Returns:
-            Boolean, true if application update is required otherwise false
-        """
-        if api.is_flat_memory() or app_new <= 0 or host_lanes_mask <= 0:
-            self.log_error("Invalid input while checking CMIS update required - is_flat_memory {}"
-                            "app_new {} host_lanes_mask {}!".format(
-                            api.is_flat_memory(), app_new, host_lanes_mask))
-            return False
+            if port.get('tx_power') and port['tx_power'] != api.get_tx_config_power():
+                return "configured TX power does not match"
+            if not restoring and optics_si_parser.optics_si_load_failed():
+                return "module optics SI settings failed to load"
+            if not restoring and optics_si_parser.optics_si_present():
+                lane_speed = port['speed'] // 1000 // port['host_lane_count']
+                vendor = optics_si_parser.get_module_vendor_key(port['pport'], port['sfp'])
+                # A blank part number gives a key of just the vendor name and a dash.
+                if not vendor or not all(vendor) or vendor[0] == vendor[1] + '-':
+                    return "module identity unavailable for optics SI lookup"
+                settings = optics_si_parser.get_optics_si_settings_value(port['pport'], lane_speed, *vendor)
+                if not isinstance(settings, dict):
+                    return "module optics SI settings unavailable"
+                if settings:
+                    return "module optics SI or precoding is configured"
 
-        app_old = 0
-        for lane in range(self.CMIS_MAX_HOST_LANES):
-            if ((1 << lane) & host_lanes_mask) == 0:
-                continue
-            if app_old == 0:
-                app_old = api.get_application(lane)
-            elif app_old != api.get_application(lane):
-                self.log_notice("Not all the lanes are in the same application mode "
-                                "app_old {} current app {} lane {} host_lanes_mask {}".format(
-                                app_old, api.get_application(lane), lane, host_lanes_mask))
-                self.log_notice("Forcing application update...")
-                return True
+            first = (mask & -mask).bit_length() - 1
+            count = port['host_lane_count']
+            if mask != ((1 << count) - 1) << first:
+                return "host lanes do not form the desired datapath"
+            pending = api.get_dpinit_pending()
+            if not isinstance(pending, dict) or any(pending.get('DPInitPending{}'.format(i + 1)) is not False
+                                                    for i in range(first, first + count)):
+                return "DPInitPending is set or unavailable"
 
-        if app_old == app_new:
-            skip = True
-            dp_state = api.get_datapath_state()
-            conf_state = api.get_config_datapath_hostlane_status()
-            for lane in range(self.CMIS_MAX_HOST_LANES):
-                if ((1 << lane) & host_lanes_mask) == 0:
-                    continue
-                name = "DP{}State".format(lane + 1)
-                if dp_state[name] != 'DataPathActivated':
-                    skip = False
-                    break
-                name = "ConfigStatusLane{}".format(lane + 1)
-                if conf_state[name] != 'ConfigSuccess':
-                    skip = False
-                    break
-            return (not skip)
-        return True
+            # AppSel alone omits DataPathID and ExplicitControl. Compare the full
+            # DPConfigLane bytes in staged set 0 and the active set (CMIS 5.2).
+            expected = bytes([(port['appl'] << 4) | (first << 1)]) * count
+            eeprom = api.xcvr_eeprom
+            for field in ('{}_0_{}'.format(xcvr_fields.STAGED_CTRL_APSEL_FIELD, first + 1),
+                          '{}{}'.format(xcvr_fields.ACTIVE_APSEL_HOSTLANE, first + 1)):
+                offset = eeprom.mem_map.get_field(field).get_offset()
+                if eeprom.read_raw(offset, count, return_raw=True) != expected:
+                    return "{} controls do not match the desired datapath".format(field)
+
+            # A silent peer can squelch host Rx. Require readable status on both
+            # sides, but only muted media Tx rules out adoption at cold discovery.
+            if 'discovery_config' not in port:
+                for side, lanes, read in (('Rx', mask, api.get_rx_output_status),
+                                          ('Tx', port['media_lanes_mask'], api.get_tx_output_status)):
+                    if not 0 < lanes < (1 << self.CMIS_MAX_HOST_LANES):
+                        return "invalid {} output lane mask".format(side)
+                    outputs = read()
+                    for lane in range(self.CMIS_MAX_HOST_LANES):
+                        if lanes & (1 << lane):
+                            key = '{}OutputStatus{}'.format(side, lane + 1)
+                            value = outputs.get(key) if isinstance(outputs, dict) else None
+                            if not isinstance(value, bool):
+                                return "{} readback unavailable or malformed".format(key)
+                            if side == 'Tx' and not value and not restoring:
+                                return "{} muted or invalid at cold discovery".format(key)
+            return None
+        # Short reads raise IndexError (optoe page select) or struct.error (fixed-size string fields).
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, TypeError, ValueError,
+                struct.error) as e:
+            return "unable to verify default CMIS datapath: {}".format(str(e) or type(e).__name__)
 
     @staticmethod
     def _api_supports_module_precoding(api):
@@ -662,6 +1023,21 @@ class CmisManagerTask(threading.Thread):
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_INSERTED)
         self.port_dict[lport]['cmis_retries'] = retries
         self.port_dict[lport]['cmis_expired'] = None # No expiration
+        if retries:
+            self._end_discovery(lport)
+
+    # These states mean xcvrd reset or lost the datapath. A later check must not
+    # treat the port as its original startup discovery.
+    _DISCOVERY_ENDING_STATES = (CMIS_STATE_DP_DEINIT, CMIS_STATE_REMOVED, CMIS_STATE_FAILED)
+
+    def _end_discovery(self, lport):
+        """Make lport permanently ineligible for default adoption in this daemon lifetime."""
+        if lport in self.port_dict:
+            self.port_dict[lport]['discovery_config'] = None
+
+    def _is_fast_restore(self, lport):
+        # A first-poll replacement looks like the startup module; only a fresh identity match proves it.
+        return self.is_fast_reboot_enabled_for_lport(lport) and self._matches_startup_module(lport)
 
     def check_module_state(self, api, states):
         """
@@ -796,7 +1172,7 @@ class CmisManagerTask(threading.Thread):
            self.log_error("{} configured tx power {} < minimum power {} supported".format(lport, tx_power, min_p))
         if tx_power > max_p:
            self.log_error("{} configured tx power {} > maximum power {} supported".format(lport, tx_power, max_p))
-        return api.set_tx_power(tx_power)
+        return self._write(lport, api.set_tx_power, tx_power)
 
     def validate_frequency_and_grid(self, api, lport, freq, grid=75):
         supported_grid, _,  _, lowf, highf = api.get_supported_freq_config()
@@ -826,7 +1202,7 @@ class CmisManagerTask(threading.Thread):
     def configure_laser_frequency(self, api, lport, freq, grid=75):
         if api.get_tuning_in_progress():
             self.log_error("{} Tuning in progress, subport selection may fail!".format(lport))
-        return api.set_laser_freq(freq, grid)
+        return self._write(lport, api.set_laser_freq, freq, grid)
 
     def post_port_active_apsel_to_db(self, api, lport, host_lanes_mask, reset_apsel=False):
         if reset_apsel == False:
@@ -978,7 +1354,6 @@ class CmisManagerTask(threading.Thread):
         speed = port_info.get('speed')
         subport = port_info.get('subport')
         appl = port_info.get('appl', 0)
-        is_fast_reboot = self.is_fast_reboot_enabled_for_lport(lport)
 
         self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
         if self.port_dict[lport]['appl'] is None:
@@ -1041,14 +1416,15 @@ class CmisManagerTask(threading.Thread):
 
         if self.port_dict[lport]['host_tx_ready'] != 'true' or \
                 self.port_dict[lport]['admin_status'] != 'up':
-            if is_fast_reboot and self.check_datapath_state(api, host_lanes_mask, ['DataPathActivated']):
+            if self._is_fast_restore(lport) and self.check_datapath_state(api, host_lanes_mask, ['DataPathActivated']):
                 self.log_notice("{} Skip datapath re-init in fast-reboot".format(lport))
             else:
+                self._end_discovery(lport)
                 self.log_notice("{} DEINIT datapath".format(lport))
-                api.set_datapath_deinit(host_lanes_mask)
+                self._write(lport, api.set_datapath_deinit, host_lanes_mask)
                 self.log_notice("{} Forcing Tx laser OFF".format(lport))
                 # Force DataPath re-init
-                api.tx_disable_channel(media_lanes_mask, True)
+                self._write(lport, api.tx_disable_channel, media_lanes_mask, True)
                 self.port_dict[lport]['forced_tx_disabled'] = True
                 txoff_duration = self.get_cmis_dp_tx_turnoff_duration_secs(api)
                 self.port_dict[lport]['txoff_duration'] = txoff_duration
@@ -1105,7 +1481,26 @@ class CmisManagerTask(threading.Thread):
                 else:
                     self.log_notice("{} Successfully configured Tx power = {}".format(lport, tx_power))
 
-        need_update = self.is_cmis_application_update_required(api, appl, host_lanes_mask)
+        # A duplicate PORT or TRANSCEIVER_INFO SET restarts the check. Recheck
+        # an adopted default only for the same configuration. Once we take
+        # control, a SET must not turn a retry into a fresh discovery.
+        config = (port_info.get('pport'), port_info.get('lanes'), port_info.get('speed'),
+                  port_info.get('subport'), appl, host_lanes_mask, port_info.get('media_lanes_mask'))
+        status = self.get_active_config_status(api, appl, host_lanes_mask)
+        fast_restore = self._is_fast_restore(lport)
+        reason = None
+        if status == 'ConfigUndefined':
+            if not self._boot_id:
+                reason = "boot ID unavailable"
+            elif retries or port_info.get('discovery_config', config) != config:
+                reason = "not initial discovery of the same datapath"
+            elif not (fast_restore or self._matches_startup_module(lport)):
+                reason = "startup module identity unavailable or changed"
+            else:
+                restoring = self.is_warm_restart_for_lport(lport) or fast_restore
+                reason = self._default_datapath_rejection(lport, restoring)
+        elif status != 'ConfigSuccess':
+            reason = status or "selected lanes do not confirm the desired active application and configuration status"
 
         # For ZR module, Datapath needs to be re-initialized on new channel selection
         if api.is_coherent_module():
@@ -1113,22 +1508,22 @@ class CmisManagerTask(threading.Thread):
             # If user requested frequency is NOT the same as configured on the module
             # force datapath re-initialization
             if 0 != freq and freq != api.get_laser_config_freq():
-                if self.validate_frequency_and_grid(api, lport, freq) == True:
-                    need_update = True
+                if self.validate_frequency_and_grid(api, lport, freq):
+                    reason = reason or "configured laser frequency does not match"
                 else:
                     # clear setting of invalid frequency config
                     self.port_dict[lport]['laser_freq'] = 0
 
         # Module precoding is applied at AP_CONF whenever the datapath is initialized. If the application
         # is already active (e.g. first rollout or a JSON change), re-initialize when the module value differs.
-        # This also runs during warm recovery, so a value changed by a warm upgrade is applied.
-        # Only this check is skipped during fast reboot.
-        if not need_update and \
-                not self.is_fast_reboot_enabled_for_lport(lport) and \
-                self.is_module_precoding_update_required(lport):
-            need_update = True
+        # A warm upgrade can change precoding. Defer only while restoring a startup module on fast reboot.
+        if (reason is None and not fast_restore
+                and self.is_module_precoding_update_required(lport)):
+            reason = "module precoding update required"
 
-        if not need_update:
+        adopted = status == 'ConfigUndefined' and reason is None
+        self._end_discovery(lport)
+        if reason is None:
             # No application updates
             # As part of xcvrd restart, the TRANSCEIVER_INFO table is deleted and
             # created with default value of 'N/A' for all the active apsel fields.
@@ -1137,12 +1532,20 @@ class CmisManagerTask(threading.Thread):
             # the CMIS state remains unchanged during xcvrd restart
             self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
             self.post_port_info_after_power_up_to_db(api, lport)
-            self.log_notice("{}: no CMIS application update required...READY".format(lport))
-            self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
-            return False
-        self.log_notice("{}: force Datapath reinit".format(lport))
+            if adopted and not self._matches_startup_module(lport):
+                reason = "cannot revalidate startup module identity"
+            else:
+                if self.update_port_transceiver_status_table_sw_cmis_state(
+                        lport, CMIS_STATE_READY, default_adopted=adopted):
+                    if adopted:
+                        port_info['discovery_config'] = config
+                        self.log_notice("{}: keeping active CMIS default datapath".format(lport))
+                    self.log_notice("{}: no CMIS application update required...READY".format(lport))
+                return False
+        self.log_notice("{}: force Datapath reinit: {}".format(lport, reason))
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_DP_DEINIT)
-        return True
+        # A removal queued during final validation must run before any hardware write.
+        return not adopted
 
     def handle_cmis_dp_deinit_state(self, lport):
         """
@@ -1164,20 +1567,21 @@ class CmisManagerTask(threading.Thread):
         # initialization of other datapaths during transition to ModuleReady
         if self.check_module_state(api, ['ModuleLowPwr']):
             self.log_notice("{}: ModuleLowPwr detected, set datapath deinit and disable Tx output for all lanes".format(lport))
+            self._end_startup_module(port_info.get('index'), lport)
             deinit_host_lanes_mask = self.port_dict[lport]['max_host_lanes_mask']
             disable_media_lanes_mask = self.port_dict[lport]['max_media_lanes_mask']
 
         # D.2.2 Software Deinitialization
-        api.set_datapath_deinit(deinit_host_lanes_mask)
+        self._write(lport, api.set_datapath_deinit, deinit_host_lanes_mask)
 
         # D.1.3 Software Configuration and Initialization
-        if not api.tx_disable_channel(disable_media_lanes_mask, True):
+        if not self._write(lport, api.tx_disable_channel, disable_media_lanes_mask, True):
             self.log_notice("{}: unable to turn off tx power with host_lanes_mask {} media_lanes_mask {}".format(lport, deinit_host_lanes_mask, disable_media_lanes_mask))
             self.port_dict[lport]['cmis_retries'] = retries + 1
             return False
 
         # Sets module to high power mode and doesn't impact datapath if module is already in high power mode
-        api.set_lpmode(False, wait_state_change=False)
+        self._write(lport, api.set_lpmode, False, wait_state_change=False)
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_AP_CONF)
         dpDeinitDuration = self.get_cmis_dp_deinit_duration_secs(api)
         modulePwrUpDuration = self.get_cmis_module_power_up_duration_secs(api)
@@ -1262,6 +1666,12 @@ class CmisManagerTask(threading.Thread):
                             else:
                                 self.log_notice("{} configured laser frequency {} GHz".format(lport, freq))
 
+                    if optics_si_parser.optics_si_load_failed():
+                        # Applying without the profile would treat it as empty.
+                        self.log_error("{}: optics SI settings failed to load, not applying "
+                                       "application".format(lport))
+                        self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)
+                        return
                     # Stage custom SI settings
                     if optics_si_parser.optics_si_present():
                         optics_si_dict = {}
@@ -1283,7 +1693,7 @@ class CmisManagerTask(threading.Thread):
                         if optics_si_dict:
                             self.log_notice("{}: Apply Optics SI found for Vendor: {}  PN: {} lane speed: {}G".
                                             format(lport, api.get_manufacturer(), api.get_model(), lane_speed))
-                            if not api.stage_custom_si_settings(host_lanes_mask, optics_si_dict):
+                            if not self._write(lport, api.stage_custom_si_settings, host_lanes_mask, optics_si_dict):
                                 self.log_notice("{}: unable to stage custom SI settings ".format(lport))
                                 self.force_cmis_reinit(lport, retries + 1)
                                 return
@@ -1295,7 +1705,7 @@ class CmisManagerTask(threading.Thread):
                             if not self._api_supports_module_precoding(api):
                                 self.log_notice("{}: module precoding {} configured but not supported "
                                                 "by the xcvr API".format(lport, module_precoding))
-                            elif not api.set_module_precoding(module_precoding):
+                            elif not self._write(lport, api.set_module_precoding, module_precoding):
                                 self.log_error("{}: failed to apply module precoding {}".format(
                                     lport, module_precoding))
                                 self.force_cmis_reinit(lport, retries + 1)
@@ -1305,8 +1715,10 @@ class CmisManagerTask(threading.Thread):
                                     lport, module_precoding))
 
                 # D.1.3 Software Configuration and Initialization
-                api.set_application(host_lanes_mask, appl, ec)
-                if not api.scs_apply_datapath_init(host_lanes_mask):
+                # After a host Apply, only ConfigSuccess can confirm the datapath.
+                self._end_discovery(lport)
+                self._write(lport, api.set_application, host_lanes_mask, appl, ec)
+                if not self._write(lport, api.scs_apply_datapath_init, host_lanes_mask):
                     self.log_notice("{}: unable to set application and stage DP init".format(lport))
                     self.force_cmis_reinit(lport, retries + 1)
                     return
@@ -1350,7 +1762,7 @@ class CmisManagerTask(threading.Thread):
                     return
 
                 # D.1.3 Software Configuration and Initialization
-                api.set_datapath_init(host_lanes_mask)
+                self._write(lport, api.set_datapath_init, host_lanes_mask)
                 dpInitDuration = self.get_cmis_dp_init_duration_secs(api)
                 self.log_notice("{}: DpInit duration {} secs".format(lport, dpInitDuration))
                 self.update_cmis_state_expiration_time(lport, dpInitDuration)
@@ -1364,7 +1776,7 @@ class CmisManagerTask(threading.Thread):
 
                 # Turn ON the laser
                 media_lanes_mask = self.port_dict[lport]['media_lanes_mask']
-                api.tx_disable_channel(media_lanes_mask, False)
+                self._write(lport, api.tx_disable_channel, media_lanes_mask, False)
                 self.log_notice("{}: Turning ON tx power".format(lport))
 
                 # Arm timer for DP_ACTIVATE state using max(dpInitDuration, dpTxTurnOnDuration)
@@ -1389,6 +1801,9 @@ class CmisManagerTask(threading.Thread):
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
                 self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
 
+        except ModuleLifetimeEnded:
+            # The queued presence event moves the port to REMOVED or restarts it.
+            return
         except Exception as e:
             self.log_error("{}: internal errors due to {}".format(lport, e))
             common.log_exception_traceback()
@@ -1424,14 +1839,22 @@ class CmisManagerTask(threading.Thread):
 
         # double-check the HW presence before moving forward
         sfp = self.port_obj_dict[pport]
-        if not sfp.get_presence():
+        present = sfp.get_presence()
+        if present is not True:
+            self._end_startup_module(pport, lport)
+            with self._adoption_lock:
+                self._record_absences((pport,))
+        if not present or pport in self._lifetime_ends:
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
-
         try:
             # Skip if XcvrApi is not supported
             api = sfp.get_xcvr_api()
+            deadline = self.port_dict[lport].pop('api_deadline', None)
             if api is None:
+                if deadline is not None and time.monotonic() < deadline:
+                    self.port_dict[lport]['api_deadline'] = deadline
+                    return
                 self.log_error("{}: skipping CMIS state machine since no xcvr api!!!".format(lport))
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
                 return
@@ -1483,6 +1906,7 @@ class CmisManagerTask(threading.Thread):
         while not self.task_stopping_event.is_set():
             # Handle port change event from main thread
             port_change_observer.handle_port_update_event()
+            self._handle_physical_presence_events()
 
             # Cache gearbox line lanes dictionary once per iteration over all ports
             self._gearbox_lanes_dict = self.xcvr_table_helper.get_gearbox_line_lanes_dict()
@@ -1509,13 +1933,13 @@ class CmisManagerTask(threading.Thread):
 
         try:
 
-            self.log_notice("Waiting for PortConfigDone...")
-            for namespace in self.namespaces:
-                self.wait_for_port_config_done(namespace)
-
             for lport in self.port_dict.keys():
                 if self.port_dict[lport].get('index') in self.port_obj_dict:
                     self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_UNKNOWN)
+
+            self.log_notice("Waiting for PortConfigDone...")
+            for namespace in self.namespaces:
+                self.wait_for_port_config_done(namespace)
 
             self.task_worker()
         except Exception as e:

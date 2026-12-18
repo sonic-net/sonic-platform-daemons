@@ -7,6 +7,29 @@
 
 Daemons for controlling platform-specific functionality in SONiC
 
+### xcvrd: CMIS startup adoption in STATE_DB
+
+`TRANSCEIVER_STATUS_SW|<logical port>` has an optional field, `cmis_default_adopted_boot_id`.
+Only `cmis_state=READY` and a marker equal to the current `/proc/sys/kernel/random/boot_id`
+identify a default datapath verified at startup. xcvrd writes these fields together. A missing,
+empty or previous-boot marker is not evidence of adoption. Consumers must still check the
+selected lanes and must not treat `ConfigUndefined` as a successful host Apply.
+
+Adoption requires a fresh EEPROM identity that matches the startup snapshot. Cold discovery
+requires readable host RX output status and valid media TX output status on the selected lanes.
+A silent peer can mute RX without preventing adoption. A cage removal, observed absence, later
+insertion, identity change, cage-wide decommission or all-lane deinit clears the proof for its
+adopted ports and restarts them. An insertion on the platform's first poll is a startup
+announcement unless an absence or identity change was observed. A same-module reseat with
+no such evidence cannot be detected. If a confirmed insertion has no readable xcvr API,
+CMIS retries for up to 130 s, then logs it and skips CMIS without adoption proof.
+
+An insertion into a previously empty cage or a module swap uses the normal CMIS path:
+a matching `ConfigSuccess` stays active, but `ConfigUndefined` requires host initialization.
+Deploy a compatible checker before or alongside xcvrd. A warm or fast downgrade to an older
+xcvrd can reinitialize adopted ports: the module still reports `ConfigUndefined`. If hitless
+rollback is required, backport and verify the change on the rollback image before rollout.
+Otherwise drain the affected links and downgrade during maintenance.
 
 # Contribution guide
 

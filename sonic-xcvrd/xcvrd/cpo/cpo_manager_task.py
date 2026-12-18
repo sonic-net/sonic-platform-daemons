@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 try:
-    from ..cmis.cmis_manager_task import CmisManagerTask
+    from ..cmis.cmis_manager_task import CmisManagerTask, ModuleLifetimeEnded
     from ..xcvrd_utilities import common
 except ImportError as e:
     raise ImportError(str(e) + " - required module not found")
@@ -42,6 +42,8 @@ class CpoManagerTask(CmisManagerTask):
             if sibling_pport == pport:
                 continue
 
+            # Deinit below disables every lane of this sibling cage.
+            self._end_startup_module(sibling_pport)
             sibling = self.port_obj_dict.get(sibling_pport)
             if sibling is None:
                 self.log_error("{}: no CPO object available for sibling physical port "
@@ -60,11 +62,13 @@ class CpoManagerTask(CmisManagerTask):
                 lanes_mask = self.get_cmis_max_host_lanes_mask(sibling_api)
                 self.log_notice("{}: set datapath deinit and disable Tx output for all lanes "
                                 "of sibling physical port {}".format(lport, sibling_pport))
-                sibling_api.set_datapath_deinit(lanes_mask)
-                if not sibling_api.tx_disable_channel(lanes_mask, True):
+                self._write(lport, sibling_api.set_datapath_deinit, lanes_mask)
+                if not self._write(lport, sibling_api.tx_disable_channel, lanes_mask, True):
                     self.log_error("{}: unable to turn off tx power of sibling physical port "
                                    "{} with lanes_mask {:#x}".format(lport, sibling_pport, lanes_mask))
                     done = False
+            except ModuleLifetimeEnded:
+                raise
             except Exception as e:
                 self.log_error("{}: failed to deinitialize sibling physical port {} due to "
                                "{}".format(lport, sibling_pport, e))
