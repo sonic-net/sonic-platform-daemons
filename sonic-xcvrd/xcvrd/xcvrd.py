@@ -180,6 +180,9 @@ class SfpStateUpdateTask(threading.Thread):
         self.sfp_error_dict = {}
         self.sfp_insert_events = {}
         self.cmis_presence_callback = None
+        self.cmis_absence_callback = None
+        # Inserts from the first platform poll. Some platforms announce every present module there.
+        self._presence_announcements = None
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -348,10 +351,15 @@ class SfpStateUpdateTask(threading.Thread):
             return
 
         events = []
+        announcements = self._presence_announcements or set()
         for key, status in port_dict.items():
             pport = int(key)
             if self._is_owned_physical_port(pport) and status in (
                     sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
+                if status == sfp_status_helper.SFP_STATUS_INSERTED and pport not in announcements:
+                    # A later insertion is a new module lifetime, even if the platform missed its removal.
+                    events.append((pport, sfp_status_helper.SFP_STATUS_REMOVED))
+                announcements.discard(pport)
                 events.append((pport, status))
         if events:
             self.cmis_presence_callback(events, self.port_mapping, self.xcvr_table_helper)
@@ -444,6 +452,7 @@ class SfpStateUpdateTask(threading.Thread):
     # Init TRANSCEIVER_STATUS_SW table
     def _init_port_sfp_status_sw_tbl(self, port_mapping, xcvr_table_helper, stop_event=threading.Event()):
         # Init TRANSCEIVER_STATUS_SW table
+        absent = set()
         logical_port_list = port_mapping.logical_port_list
         for logical_port_name in logical_port_list:
             if stop_event.is_set():
@@ -471,9 +480,13 @@ class SfpStateUpdateTask(threading.Thread):
                     break
 
                 if not common._wrapper_get_presence(physical_port):
+                    absent.add(physical_port)
                     common.update_port_transceiver_status_table_sw(logical_port_name, xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_REMOVED)
                 else:
                     common.update_port_transceiver_status_table_sw(logical_port_name, xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_INSERTED)
+
+        if absent and self.cmis_absence_callback is not None:
+            self.cmis_absence_callback(absent, port_mapping, xcvr_table_helper)
 
     def init(self):
         port_mapping_data = port_event_helper.get_port_mapping(self.namespaces)
@@ -575,6 +588,9 @@ class SfpStateUpdateTask(threading.Thread):
                 timeout = SFP_INSERT_EVENT_POLL_PERIOD_MSECS
             status, port_dict, error_dict = self._get_port_change_event(timeout)
             if status:
+                if self._presence_announcements is None:
+                    self._presence_announcements = {int(key) for key, value in port_dict.items()
+                                                    if value == sfp_status_helper.SFP_STATUS_INSERTED}
                 # Soak SFP insert events across various ports (updates port_dict)
                 _wrapper_soak_sfp_insert_event(self.sfp_insert_events, port_dict)
             if not port_dict:
@@ -1098,10 +1114,11 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         self.namespaces = multi_asic.get_front_end_namespaces()
 
         if all(common.is_fast_reboot_enabled(ns) for ns in self.namespaces):
-            self.log_notice("Skip loading media_settings.json and optics_si_settings.json in case of fast-reboot")
+            self.log_notice("Skip loading media_settings.json in case of fast-reboot")
         else:
             media_settings_parser.load_media_settings()
-            optics_si_parser.load_optics_si_settings()
+        # Fast-restored datapaths skip Apply, but later insertions and host Apply need module profiles.
+        optics_si_parser.load_optics_si_settings()
 
         # Make sure this daemon started after all port configured
         self.log_notice("XCVRD INIT: Wait for port config is done")
@@ -1121,8 +1138,10 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
 
         # Clear retained evidence even if CMIS management is disabled in this process.
-        for lport, asic_id in port_mapping_data.logical_to_asic.items():
-            self.xcvr_table_helper.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
+        # Rows of ports deleted while xcvrd was down are not in the current mapping.
+        for status_tbl in self.xcvr_table_helper.status_sw_tbl.values():
+            for lport in status_tbl.getKeys():
+                status_tbl.hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
         self.initialize_port_init_control_fields_in_port_table(port_mapping_data)
 
         # Remove the TRANSCEIVER_INFO table if the transceiver is absent.
@@ -1240,6 +1259,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             sfp_state_update = SfpStateUpdateTask(self.namespaces, port_mapping_data, self.sfp_obj_dict, self.stop_event, self.sfp_error_event)
             if cmis_manager is not None:
                 sfp_state_update.cmis_presence_callback = cmis_manager.on_physical_presence_events
+                sfp_state_update.cmis_absence_callback = cmis_manager.revoke_absent_startup_modules
             sfp_state_update.start()
             self.threads.append(sfp_state_update)
         else:

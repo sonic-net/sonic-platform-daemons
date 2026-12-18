@@ -134,8 +134,10 @@ class CmisManagerTask(threading.Thread):
                     modules[pport] = None
                     if self._boot_id:
                         modules[pport] = self._read_module_identity(pport, device.get_xcvr_api())
-            except (AttributeError, NotImplementedError, OSError, RuntimeError) as e:
-                self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, e))
+            # Platform API factories can raise decode, parse or short-read errors for one cage.
+            except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                    TypeError, ValueError) as e:
+                self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, repr(e)))
         return modules
 
     def _read_module_identity(self, pport, api):
@@ -183,7 +185,8 @@ class CmisManagerTask(threading.Thread):
                 if asic_id is not None:
                     tables.get_status_sw_tbl(asic_id).hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
 
-    def _matches_startup_module(self, port):
+    def _matches_startup_module(self, lport):
+        port = self.port_dict[lport]
         pport = port.get('index')
         with self._adoption_lock:
             identity = self._startup_modules.get(pport)
@@ -191,9 +194,23 @@ class CmisManagerTask(threading.Thread):
             return False
         if self._read_module_identity(pport, port['api']) == identity:
             return True
+        self._end_startup_module(pport, lport)
+        return False
+
+    def _end_startup_module(self, pport, keep=None):
+        """Revoke the cage's startup proof and restart its adopted ports other than keep."""
         with self._adoption_lock:
             self._revoke_startup_modules((pport,), self.xcvr_table_helper)
-        return False
+        for lport, info in self.port_dict.items():
+            if info.get('index') == pport:
+                if lport != keep and info.get('discovery_config') is not None:
+                    self.force_cmis_reinit(lport)
+                self._end_discovery(lport)
+
+    def revoke_absent_startup_modules(self, pports, port_mapping, tables):
+        """Revoke proof for cages that another task observed empty. State is left to the CMIS worker."""
+        with self._adoption_lock:
+            self._revoke_startup_modules([p for p in pports if p in self._startup_modules], tables, port_mapping)
 
     def on_physical_presence_events(self, events, port_mapping, tables):
         """Revoke proof for the batch, then hand off state-machine changes to the CMIS thread."""
@@ -499,13 +516,7 @@ class CmisManagerTask(threading.Thread):
             # decommission state machine.
             return
         self.decomm_pending_dict[physical_port_idx] = lport
-        with self._adoption_lock:
-            self._revoke_startup_modules((physical_port_idx,), self.xcvr_table_helper)
-        for sibling, info in self.port_dict.items():
-            if info.get('index') == physical_port_idx:
-                if sibling != lport and info.get('discovery_config') is not None:
-                    self.force_cmis_reinit(sibling)
-                self._end_discovery(sibling)
+        self._end_startup_module(physical_port_idx, lport)
         self.log_notice("{}: DECOMMISSION: setting decomm_pending for physical port "
                         "{}".format(lport, physical_port_idx))
 
@@ -1327,7 +1338,7 @@ class CmisManagerTask(threading.Thread):
                 reason = "boot ID unavailable"
             elif retries or port_info.get('discovery_config', config) != config:
                 reason = "not initial discovery of the same datapath"
-            elif not self._matches_startup_module(port_info):
+            elif not self._matches_startup_module(lport):
                 reason = "startup module identity unavailable or changed"
             else:
                 restoring = self.is_warm_restart_for_lport(lport) or self._is_fast_restore(lport)
@@ -1365,7 +1376,7 @@ class CmisManagerTask(threading.Thread):
             # the CMIS state remains unchanged during xcvrd restart
             self.post_port_active_apsel_to_db(api, lport, host_lanes_mask)
             self.post_port_info_after_power_up_to_db(api, lport)
-            if adopted and not self._matches_startup_module(port_info):
+            if adopted and not self._matches_startup_module(lport):
                 reason = "cannot revalidate startup module identity"
             else:
                 if self.update_port_transceiver_status_table_sw_cmis_state(
@@ -1400,6 +1411,7 @@ class CmisManagerTask(threading.Thread):
         # initialization of other datapaths during transition to ModuleReady
         if self.check_module_state(api, ['ModuleLowPwr']):
             self.log_notice("{}: ModuleLowPwr detected, set datapath deinit and disable Tx output for all lanes".format(lport))
+            self._end_startup_module(port_info.get('index'), lport)
             deinit_host_lanes_mask = self.port_dict[lport]['max_host_lanes_mask']
             disable_media_lanes_mask = self.port_dict[lport]['max_media_lanes_mask']
 
@@ -1664,8 +1676,7 @@ class CmisManagerTask(threading.Thread):
         sfp = self.port_obj_dict[pport]
         present = sfp.get_presence()
         if present is not True:
-            with self._adoption_lock:
-                self._revoke_startup_modules((pport,), self.xcvr_table_helper)
+            self._end_startup_module(pport, lport)
         if not present or pport in self._removed_pports:
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return

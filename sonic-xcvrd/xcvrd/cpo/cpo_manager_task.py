@@ -42,6 +42,8 @@ class CpoManagerTask(CmisManagerTask):
             if sibling_pport == pport:
                 continue
 
+            # Deinit below disables every lane of this sibling cage.
+            self._end_startup_module(sibling_pport)
             sibling = self.port_obj_dict.get(sibling_pport)
             if sibling is None:
                 self.log_error("{}: no CPO object available for sibling physical port "

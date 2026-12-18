@@ -266,12 +266,19 @@ class TestCpoManager:
     def test_all_lanes_of_sibling_are_deinitialized(self):
         cpo, sibling = self._make_cpo_obj(), self._make_cpo_obj()
         task = self._make_cpo_manager_task({1: cpo, 2: sibling, 3: self._make_cpo_obj()})
+        task._startup_modules.update({1: ('OUI', 'ONE'), 2: ('OUI', 'TWO')})
+        task.port_dict['Ethernet8']['discovery_config'] = ('adopted',)
+        task.force_cmis_reinit = MagicMock()
         with patched_topology():
             assert task.deinit_oe_sibling_pports('Ethernet0') is True
 
         sibling_api = sibling.get_xcvr_api.return_value
         sibling_api.set_datapath_deinit.assert_called_once_with(0xff)
         sibling_api.tx_disable_channel.assert_called_once_with(0xff, True)
+        # The adopted sibling cage loses its proof and restarts; the lead's own cage is left to the base task.
+        assert task._startup_modules == {1: ('OUI', 'ONE')}
+        task.force_cmis_reinit.assert_called_once_with('Ethernet8')
+        assert task.port_dict['Ethernet8']['discovery_config'] is None
 
         # The lanes of the physical port of lport itself are left to the superclass CMIS logic,
         # and physical port 3 belongs to another optical engine
