@@ -19,8 +19,10 @@ Adoption requires a fresh EEPROM identity that matches the startup snapshot. Col
 requires readable host RX output status and valid media TX output status on the selected lanes.
 A silent peer can mute RX without preventing adoption. A cage removal, observed absence, later
 insertion, identity change, cage-wide decommission or all-lane deinit clears the proof for its
-adopted ports and restarts them. An insertion on the platform's first poll is treated as a
-startup announcement. A same-module reseat before that poll cannot be detected.
+adopted ports and restarts them. An insertion on the platform's first poll is a startup
+announcement unless an absence or identity change was observed. A same-module reseat with
+no such evidence cannot be detected. If a confirmed insertion has no readable xcvr API,
+CMIS retries for up to 130 s, then logs it and skips CMIS without adoption proof.
 
 An insertion into a previously empty cage or a module swap uses the normal CMIS path:
 a matching `ConfigSuccess` stays active, but `ConfigUndefined` requires host initialization.
