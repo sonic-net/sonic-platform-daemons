@@ -208,9 +208,13 @@ class CmisManagerTask(threading.Thread):
                 self._end_discovery(lport)
 
     def revoke_absent_startup_modules(self, pports, port_mapping, tables):
-        """Revoke proof for cages that another task observed empty. State is left to the CMIS worker."""
+        """Revoke proof for cages another task observed empty; the CMIS worker restarts adopted ports."""
         with self._adoption_lock:
-            self._revoke_startup_modules([p for p in pports if p in self._startup_modules], tables, port_mapping)
+            absent = [p for p in pports if p in self._startup_modules]
+            self._revoke_startup_modules(absent, tables, port_mapping)
+            for pport in absent:
+                # No REMOVED latch: the module may already be back without a platform edge.
+                self._physical_presence_events.put((pport, None))
 
     def on_physical_presence_events(self, events, port_mapping, tables):
         """Revoke proof for the batch, then hand off state-machine changes to the CMIS thread."""
@@ -228,7 +232,9 @@ class CmisManagerTask(threading.Thread):
                 pport, status = self._physical_presence_events.get_nowait()
             except queue.Empty:
                 return
-            if status == sfp_status_helper.SFP_STATUS_REMOVED:
+            if status is None:
+                self._end_startup_module(pport)
+            elif status == sfp_status_helper.SFP_STATUS_REMOVED:
                 self._removed_pports.add(pport)
                 self.decomm_pending_dict.pop(pport, None)
                 for lport, info in self.port_dict.items():

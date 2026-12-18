@@ -4451,17 +4451,31 @@ class TestXcvrdScript(object):
         assert common.get_cmis_state_from_state_db(sibling, table) == CMIS_STATE_INSERTED
         assert task.port_dict[sibling]['discovery_config'] is None
 
-    def test_CmisManagerTask_absence_at_inventory_revokes_startup_module(self):
+    def test_CmisManagerTask_absence_at_inventory_restarts_adopted_ports(self):
         mapping = PortMapping()
-        for lport, pport in (('Ethernet0', 1), ('Ethernet8', 2)):
+        for lport, pport in (('Ethernet0', 1), ('Ethernet4', 1), ('Ethernet8', 2)):
             mapping.handle_port_change_event(PortChangeEvent(lport, pport, 0, PortChangeEvent.PORT_ADD))
         task = CmisManagerTask(DEFAULT_NAMESPACE, mapping, {}, threading.Event())
         task._startup_modules.update({1: ('OUI', 'ONE'), 2: ('OUI', 'TWO')})
-        tables = MagicMock()
-        task.revoke_absent_startup_modules({1, 3}, mapping, tables)
+        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        task.xcvr_table_helper.get_status_sw_tbl = MagicMock(return_value=table)
+        for lport in ('Ethernet0', 'Ethernet4', 'Ethernet8'):
+            task.port_dict[lport]['discovery_config'] = ('adopted',)
+            table.set(lport, [('cmis_state', CMIS_STATE_READY), ('cmis_default_adopted_boot_id', task._boot_id)])
+        # The SFP thread only revokes proof; the CMIS worker restarts the rows without hardware I/O there.
+        task.revoke_absent_startup_modules({1, 3}, mapping, task.xcvr_table_helper)
         assert task._startup_modules == {2: ('OUI', 'TWO')}
-        tables.get_status_sw_tbl.return_value.hdel.assert_called_once_with('Ethernet0', 'cmis_default_adopted_boot_id')
-        assert task._physical_presence_events.empty()
+        for lport in ('Ethernet0', 'Ethernet4'):
+            assert table.hget(lport, 'cmis_default_adopted_boot_id') == (False, None)
+            assert common.get_cmis_state_from_state_db(lport, table) == CMIS_STATE_READY
+        task._handle_physical_presence_events()
+        for lport in ('Ethernet0', 'Ethernet4'):
+            assert common.get_cmis_state_from_state_db(lport, table) == CMIS_STATE_INSERTED
+            assert task.port_dict[lport]['discovery_config'] is None
+        # No removal latch: a module that is already back proceeds on the next sweep.
+        assert 1 not in task._removed_pports
+        assert table.hget('Ethernet8', 'cmis_default_adopted_boot_id') == (True, task._boot_id)
+        assert task.port_dict['Ethernet8']['discovery_config'] == ('adopted',)
 
     def test_CmisManagerTask_failed_identity_read_is_logged(self, default_datapath):
         task, api, _ = default_datapath
@@ -8095,37 +8109,64 @@ class TestXcvrdScript(object):
         task.cmis_presence_callback.assert_called_once_with(
             [(OWNED_PORT, SFP_STATUS_INSERTED)], task.port_mapping, task.xcvr_table_helper)
 
-    @pytest.mark.parametrize("first_poll, later_events", [
+    @pytest.mark.parametrize("polls, calls", [
         # A platform that announces present modules on its first poll, then reports a real swap.
-        ({'1': SFP_STATUS_INSERTED}, [[(1, SFP_STATUS_REMOVED)], [(1, SFP_STATUS_REMOVED), (1, SFP_STATUS_INSERTED)]]),
+        ([(0, {'1': SFP_STATUS_INSERTED}), (0.5, {}), (2.5, {}), (50, {'1': SFP_STATUS_INSERTED}),
+          (51, {'1': SFP_STATUS_INSERTED}), (52, {}), (53.5, {})],
+         [(2.5, SFP_STATUS_INSERTED), (50, SFP_STATUS_REMOVED), (53.5, SFP_STATUS_INSERTED)]),
         # A platform that filters its first sample: a later insert-only change is a new module lifetime.
-        ({}, [[(1, SFP_STATUS_REMOVED), (1, SFP_STATUS_INSERTED)]]),
+        ([(0, {}), (100, {'1': SFP_STATUS_INSERTED}), (101, {}), (103, {})],
+         [(100, SFP_STATUS_REMOVED), (103, SFP_STATUS_INSERTED)]),
     ], ids=['announce-first-poll', 'insert-only'])
-    @patch('time.sleep', MagicMock())
-    @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
-    @patch('xcvrd.xcvrd._wrapper_soak_sfp_insert_event', MagicMock())
+    @patch('xcvrd.xcvrd.MGMT_INIT_TIME_DELAY_SECS', 2)
     @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.init', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.common.get_port_device', MagicMock())
-    @patch('xcvrd.xcvrd_utilities.common.del_port_sfp_dom_info_from_db', MagicMock())
     @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_media_setting', MagicMock())
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.post_port_info_to_db', MagicMock())
     @patch('xcvrd.xcvrd_utilities.common.update_port_transceiver_status_table_sw', MagicMock())
-    def test_SfpStateUpdateTask_later_insert_ends_module_lifetime(self, first_poll, later_events):
-        port_mapping = PortMapping()
-        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
-        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, {1: MagicMock()}, threading.Event(), threading.Event())
-        task.dom_db_utils.post_port_dom_thresholds_to_db = MagicMock()
-        task.vdm_db_utils.post_port_vdm_thresholds_to_db = MagicMock()
-        task.cmis_presence_callback = MagicMock()
-        polls = [first_poll] + [{'1': events[-1][1]} for events in later_events]
-        task._get_port_change_event = MagicMock(side_effect=[(True, dict(poll), {}) for poll in polls])
-        stop_event = threading.Event()
-        stop_event.is_set = MagicMock(side_effect=[False] * len(polls) + [True])
-        task.task_worker(stop_event, threading.Event())
-        expected = ([[(1, SFP_STATUS_INSERTED)]] if first_poll else []) + later_events
-        assert [c.args[0] for c in task.cmis_presence_callback.call_args_list] == expected
+    def test_SfpStateUpdateTask_insertion_soak_revokes_before_reinit(self, polls, calls):
+        mapping = PortMapping()
+        mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+        device = MagicMock()
+        device.get_presence.return_value = True
+        stop = threading.Event()
+        cmis = CmisManagerTask(DEFAULT_NAMESPACE, mapping, {1: device}, stop)
+        cmis._startup_modules[1] = (b'\x01\x02\x03', 'SERIAL')
+        table = Table("STATE_DB", TRANSCEIVER_STATUS_SW_TABLE)
+        cmis.xcvr_table_helper.get_status_sw_tbl = MagicMock(return_value=table)
+        table.set('Ethernet0', [('cmis_state', CMIS_STATE_READY), ('cmis_default_adopted_boot_id', 'BOOT')])
+        sfp = SfpStateUpdateTask(DEFAULT_NAMESPACE, mapping, {1: device}, stop, threading.Event())
+        sfp.xcvr_table_helper = MagicMock()
+        sfp.xcvr_table_helper.get_status_sw_tbl.return_value = table
+        sfp.dom_db_utils.post_port_dom_thresholds_to_db = MagicMock()
+        sfp.vdm_db_utils.post_port_vdm_thresholds_to_db = MagicMock()
+        now = [0]
+        seen = []
+        sfp.cmis_presence_callback = MagicMock(side_effect=lambda events, *args: (
+            seen.extend((now[0], status) for _, status in events), cmis.on_physical_presence_events(events, *args)))
+        markers = []
+
+        def poll(timeout):
+            markers.append(table.hget('Ethernet0', 'cmis_default_adopted_boot_id'))
+            now[0], events = polls[len(markers) - 1]
+            if len(markers) == len(polls):
+                stop.set()
+            return True, dict(events), {}
+
+        sfp._get_port_change_event = poll
+        clock = MagicMock()
+        clock.time.side_effect = lambda: now[0]
+        with patch('xcvrd.xcvrd.time', clock), patch('xcvrd.xcvrd_utilities.common.get_port_device', MagicMock()):
+            sfp.task_worker(stop, sfp.sfp_error_event)
+        # Proof ends at the raw insertion poll; CMIS reinit waits for the soaked insertion.
+        assert seen == calls
+        removed = [t for t, _ in polls].index(next(t for t, status in calls if status == SFP_STATUS_REMOVED))
+        assert markers[:removed + 1] == [(True, 'BOOT')] * (removed + 1)
+        assert markers[removed + 1:] == [(False, None)] * (len(markers) - removed - 1)
+        cmis._handle_physical_presence_events()
+        assert common.get_cmis_state_from_state_db('Ethernet0', table) == CMIS_STATE_INSERTED
+        assert 1 not in cmis._startup_modules
 
     @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())

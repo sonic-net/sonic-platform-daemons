@@ -181,8 +181,9 @@ class SfpStateUpdateTask(threading.Thread):
         self.sfp_insert_events = {}
         self.cmis_presence_callback = None
         self.cmis_absence_callback = None
-        # Inserts from the first platform poll. Some platforms announce every present module there.
-        self._presence_announcements = None
+        self._presence_sampled = False
+        # Physical ports whose module lifetime end was reported and no insertion has matured since.
+        self._ended_lifetimes = set()
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -346,23 +347,28 @@ class SfpStateUpdateTask(threading.Thread):
         """Return whether this task is responsible for physical_port"""
         return physical_port in self.port_obj_dict
 
-    def _notify_cmis_presence(self, port_dict):
+    def _notify_cmis_presence(self, port_dict, statuses):
         if self.cmis_presence_callback is None:
             return
 
-        events = []
-        announcements = self._presence_announcements or set()
-        for key, status in port_dict.items():
-            pport = int(key)
-            if self._is_owned_physical_port(pport) and status in (
-                    sfp_status_helper.SFP_STATUS_INSERTED, sfp_status_helper.SFP_STATUS_REMOVED):
-                if status == sfp_status_helper.SFP_STATUS_INSERTED and pport not in announcements:
-                    # A later insertion is a new module lifetime, even if the platform missed its removal.
-                    events.append((pport, sfp_status_helper.SFP_STATUS_REMOVED))
-                announcements.discard(pport)
-                events.append((pport, status))
+        events = [(int(key), status) for key, status in port_dict.items()
+                  if status in statuses and self._is_owned_physical_port(int(key))]
         if events:
             self.cmis_presence_callback(events, self.port_mapping, self.xcvr_table_helper)
+
+    def _notify_cmis_lifetime_ends(self, port_dict):
+        """Report raw removals and post-inventory insertions before the insert soak."""
+        first_sample = not self._presence_sampled
+        self._presence_sampled = True
+        ends = {}
+        for key, status in port_dict.items():
+            # The first sample is inventory: some platforms announce every present module there.
+            if status == sfp_status_helper.SFP_STATUS_REMOVED or (
+                    status == sfp_status_helper.SFP_STATUS_INSERTED and not first_sample):
+                if int(key) not in self._ended_lifetimes:
+                    ends[key] = sfp_status_helper.SFP_STATUS_REMOVED
+        self._ended_lifetimes.update(int(key) for key in ends)
+        self._notify_cmis_presence(ends, (sfp_status_helper.SFP_STATUS_REMOVED,))
 
     def _owns_all_physical_ports(self, logical_port_name, physical_port_list):
         """Return whether this task is responsible for every physical port in physical_port_list"""
@@ -588,9 +594,8 @@ class SfpStateUpdateTask(threading.Thread):
                 timeout = SFP_INSERT_EVENT_POLL_PERIOD_MSECS
             status, port_dict, error_dict = self._get_port_change_event(timeout)
             if status:
-                if self._presence_announcements is None:
-                    self._presence_announcements = {int(key) for key, value in port_dict.items()
-                                                    if value == sfp_status_helper.SFP_STATUS_INSERTED}
+                # Proof must end on the raw change; CMIS reinit waits for the soaked insertion.
+                self._notify_cmis_lifetime_ends(port_dict)
                 # Soak SFP insert events across various ports (updates port_dict)
                 _wrapper_soak_sfp_insert_event(self.sfp_insert_events, port_dict)
             if not port_dict:
@@ -640,7 +645,9 @@ class SfpStateUpdateTask(threading.Thread):
                     #   2. the state was init and transition to normal after got the event.
                     #      this is for the vendors who don't implement "system_not_ready/system_becom_ready" logic
                     # Per-port I/O can block while CMIS is verifying a later cage in the same batch.
-                    self._notify_cmis_presence(port_dict)
+                    self._ended_lifetimes.difference_update(
+                        int(key) for key, value in port_dict.items() if value == sfp_status_helper.SFP_STATUS_INSERTED)
+                    self._notify_cmis_presence(port_dict, (sfp_status_helper.SFP_STATUS_INSERTED,))
                     logical_port_dict = {}
                     for key, value in port_dict.items():
                         # Validate that this event belongs to the set of ports this task is responsible for.
