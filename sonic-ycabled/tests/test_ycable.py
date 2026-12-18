@@ -11,9 +11,9 @@ import time
 import traceback
 
 if sys.version_info >= (3, 3):
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import MagicMock, call, patch
 else:
-    from mock import MagicMock, patch
+    from mock import MagicMock, call, patch
 
 
 daemon_base.db_connect = MagicMock()
@@ -35,6 +35,17 @@ os.environ["YCABLE_UNIT_TESTING"] = "1"
 
 
 class TestYcableScript(object):
+
+    @patch("sonic_py_common.multi_asic.get_front_end_namespaces", return_value=["asic0", "asic1"])
+    @patch("sonic_py_common.multi_asic.is_multi_asic", return_value=True)
+    @patch.object(daemon_base, "db_connect")
+    def test_log_configuration_authenticates_each_namespace(self, connect, _is_multi_asic, _namespaces):
+        y_cable_table_helper.DaemonYcableTableHelper()
+
+        assert [connection for connection in connect.call_args_list if connection.args[0] == "CONFIG_DB"] == [
+            call("CONFIG_DB", "asic0", use_tcp=False, authenticate=True),
+            call("CONFIG_DB", "asic1", use_tcp=False, authenticate=True),
+        ]
 
     @patch("time.sleep", side_effect=Exception("Ignore it for just breaking the thread"))
     def test_ycable_info_helper_class_run(self, mocked_sleep):

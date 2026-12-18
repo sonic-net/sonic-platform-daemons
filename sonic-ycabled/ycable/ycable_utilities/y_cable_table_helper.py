@@ -176,7 +176,7 @@ class DaemonYcableTableHelper(object):
             asic_id = multi_asic.get_asic_index_from_namespace(namespace)
             self.appl_db[asic_id] = daemon_base.db_connect("APPL_DB", namespace, use_tcp=False, authenticate=True)
             self.state_db[asic_id] = daemon_base.db_connect("STATE_DB", namespace, use_tcp=False, authenticate=True)
-            self.config_db[asic_id] = daemon_base.db_connect("CONFIG_DB", namespace, use_tcp=False)
+            self.config_db[asic_id] = daemon_base.db_connect("CONFIG_DB", namespace, use_tcp=False, authenticate=True)
             self.port_tbl[asic_id] = swsscommon.Table(self.config_db[asic_id], "MUX_CABLE")
             self.y_cable_tbl[asic_id] = swsscommon.Table(
                 self.state_db[asic_id], swsscommon.STATE_HW_MUX_CABLE_TABLE_NAME)
