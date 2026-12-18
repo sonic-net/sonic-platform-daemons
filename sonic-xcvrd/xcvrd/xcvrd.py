@@ -1061,7 +1061,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         # Load platform specific sfputil class
         if platform_chassis is None:
             try:
-                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
             except Exception as e:
                 self.log_error("Failed to load sfputil: {}".format(str(e)), True)
                 sys.exit(SFPUTIL_LOAD_ERROR)

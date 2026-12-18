@@ -332,7 +332,7 @@ class DaemonYcable(daemon_base.DaemonBase):
         if platform_chassis is None or platform_sfputil is None:
             if is_vs is False:
                 try:
-                    platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                    platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
                 except Exception as e:
                     self.log_error("Failed to load sfputil: {}".format(str(e)), True)
                     sys.exit(SFPUTIL_LOAD_ERROR)

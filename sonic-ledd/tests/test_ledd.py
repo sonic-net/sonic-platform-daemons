@@ -134,7 +134,7 @@ def test_daemon_ledd_initialization(mock_fp_ports, mock_port_observer, mock_get_
     mock_get_namespaces.return_value = ["namespace1", "namespace2"]
     daemon_ledd = ledd.DaemonLedd()
 
-    mock_load_platform_util.assert_called_once_with("led_control", "LedControl")
+    mock_load_platform_util.assert_called_once_with("led_control", "LedControl", use_tcp=False)
     mock_port_observer.return_value.subscribePortTable.assert_called_once_with(["namespace1", "namespace2"])
     mock_fp_ports.return_value.initPortLeds.assert_called_once()
 

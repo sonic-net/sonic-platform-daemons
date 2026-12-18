@@ -179,7 +179,7 @@ class DaemonLedd(daemon_base.DaemonBase):
 
         # Load platform-specific LedControl module
         try:
-            self.led_control = self.load_platform_util(LED_MODULE_NAME, LED_CLASS_NAME)
+            self.led_control = self.load_platform_util(LED_MODULE_NAME, LED_CLASS_NAME, use_tcp=False)
         except Exception as e:
             self.log_error("Failed to load ledutil: %s" % (str(e)), True)
             sys.exit(LEDUTIL_LOAD_ERROR)

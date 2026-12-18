@@ -61,7 +61,7 @@ class DaemonSyseeprom(daemon_base.DaemonBase):
 
             # If we didn't successfully load the class from the sonic_platform package, try loading the old plugin
             try:
-                self.eeprom = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                self.eeprom = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
             except Exception as e:
                 self.log_error("Failed to load platform-specific eeprom from deprecated plugin: {}".format(repr(e)))
 
