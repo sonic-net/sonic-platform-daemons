@@ -181,10 +181,13 @@ class SfpStateUpdateTask(threading.Thread):
         self.sfp_insert_events = {}
         self.cmis_presence_callback = None
         self.cmis_absence_callback = None
+        self.cmis_identity_callback = None
+        self.cmis_evict_callback = None
         self._presence_sampled = False
         # Physical ports whose module lifetime end was reported and no insertion has matured since.
         self._ended_lifetimes = set()
-        self._inventory_gaps = set()
+        # Matured insertions held back until their old decoder is evicted.
+        self._held_inserts = set()
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -360,35 +363,74 @@ class SfpStateUpdateTask(threading.Thread):
 
     def _notify_cmis_lifetime_ends(self, port_dict):
         """Report raw removals and post-inventory insertions before the insert soak."""
+        # Only CMIS-managed modules have lifetimes to track; a CPO laser change must not evict its engine.
+        if self.cmis_presence_callback is None:
+            return
         first_sample = not self._presence_sampled
         self._presence_sampled = True
-        gaps, self._inventory_gaps = self._inventory_gaps, set()
-        ends = {}
+        ends = set()
+        inventory = set()
         for key, status in port_dict.items():
-            # The first sample is inventory: some platforms announce every present module there.
-            if not self._is_owned_physical_port(int(key)):
+            pport = int(key)
+            if not self._is_owned_physical_port(pport):
                 continue
-            if status == sfp_status_helper.SFP_STATUS_REMOVED or (
-                    status == sfp_status_helper.SFP_STATUS_INSERTED and (
-                        not first_sample or int(key) in gaps)):
-                if int(key) not in self._ended_lifetimes:
-                    ends[key] = sfp_status_helper.SFP_STATUS_REMOVED
-        self._ended_lifetimes.update(int(key) for key in ends)
-        self._notify_cmis_presence(ends, (sfp_status_helper.SFP_STATUS_REMOVED,))
+            # The first sample is inventory: some platforms announce every present module there.
+            # CMIS decides from the absences it recorded whether such an insertion is a new lifetime.
+            if status == sfp_status_helper.SFP_STATUS_INSERTED and first_sample:
+                inventory.add(pport)
+            elif status in (sfp_status_helper.SFP_STATUS_REMOVED, sfp_status_helper.SFP_STATUS_INSERTED):
+                if pport not in self._ended_lifetimes:
+                    ends.add(pport)
+        if not ends and not first_sample:
+            return
+        ended = self.cmis_presence_callback([(pport, sfp_status_helper.SFP_STATUS_REMOVED) for pport in sorted(ends)],
+                                            self.port_mapping, self.xcvr_table_helper,
+                                            inventory=inventory if first_sample else None)
+        self._ended_lifetimes.update(ends)
+        self._ended_lifetimes.update(ended or ())
 
     def _report_absent(self, physical_port, port_mapping):
         """Revoke startup proof as soon as a cage is observed empty."""
-        if not self._presence_sampled:
-            # A first-poll insertion after this gap is a new module lifetime, not inventory.
-            self._inventory_gaps.add(physical_port)
         if self.cmis_absence_callback is not None:
             self.cmis_absence_callback((physical_port,), port_mapping, self.xcvr_table_helper)
 
-    def _remove_xcvr_api(self, physical_port):
+    def _remove_xcvr_api(self, physical_port, defer=True):
+        """Return False if a CMIS write is in progress on the cage. With defer, the writer evicts
+        when it ends; without, the caller retries."""
+        if self.cmis_evict_callback is not None:
+            # Never blocks this poller on a write in progress.
+            return self.cmis_evict_callback(physical_port, defer=defer)
         try:
             common.get_port_device(physical_port).remove_xcvr_api()
         except (NotImplementedError, AttributeError) as e:
             helper_logger.log_error(f"Failed to remove xcvr api for port {physical_port}: {str(e)}")
+        return True
+
+    def _hold_inserts_until_evicted(self, port_dict):
+        """Evict the old decoder of each matured new-lifetime insertion before its inventory read
+        and CMIS release. Hold one back, and keep polling, while a CMIS write is on its cage."""
+        if self.cmis_presence_callback is None:
+            return
+        for key in self._held_inserts:
+            port_dict.setdefault(key, sfp_status_helper.SFP_STATUS_INSERTED)
+        self._held_inserts = set()
+        inserted = [key for key, value in port_dict.items()
+                    if value == sfp_status_helper.SFP_STATUS_INSERTED and self._is_owned_physical_port(int(key))]
+        # First-sample inventory: CMIS ends a lifetime for an absence in its soak or a changed identity.
+        soaked = {int(key) for key in inserted if int(key) not in self._ended_lifetimes}
+        if soaked:
+            self._ended_lifetimes.update(self.cmis_presence_callback(
+                [], self.port_mapping, self.xcvr_table_helper, soaked=soaked) or ())
+        for key in inserted:
+            pport = int(key)
+            if pport not in self._ended_lifetimes:
+                continue
+            # An insert-only replacement never reaches the removal branch that drops the old decoder.
+            if self._remove_xcvr_api(pport, defer=False) is False:
+                self._held_inserts.add(key)
+                del port_dict[key]
+            else:
+                self._ended_lifetimes.discard(pport)
 
     def _owns_all_physical_ports(self, logical_port_name, physical_port_list):
         """Return whether this task is responsible for every physical port in physical_port_list"""
@@ -513,6 +555,10 @@ class SfpStateUpdateTask(threading.Thread):
     def init(self):
         port_mapping_data = port_event_helper.get_port_mapping(self.namespaces)
 
+        if self.cmis_identity_callback is not None:
+            # The startup probe and this inventory pass share a cached decoder. Rebuild it for a swapped module.
+            self.cmis_identity_callback(sorted(self.port_obj_dict), port_mapping_data, self.xcvr_table_helper)
+
         # Post all the current interface sfp/dom threshold info to STATE_DB
         self.retry_eeprom_set = self._post_port_sfp_info_and_dom_thr_to_db_once(port_mapping_data, self.xcvr_table_helper, self.main_thread_stop_event)
         helper_logger.log_notice("{}: Posted all port DOM/SFP info to DB".format(self.name))
@@ -606,14 +652,17 @@ class SfpStateUpdateTask(threading.Thread):
             next_state = state
             time_start = time.time()
             # Ensure not to block for any event if sfp insert event is pending
-            if self.sfp_insert_events:
+            if self.sfp_insert_events or self._held_inserts:
                 timeout = SFP_INSERT_EVENT_POLL_PERIOD_MSECS
             status, port_dict, error_dict = self._get_port_change_event(timeout)
             if status:
                 # Proof must end on the raw change; CMIS reinit waits for the soaked insertion.
                 self._notify_cmis_lifetime_ends(port_dict)
+                # A newer raw edge supersedes a held insertion: it soaks from that edge.
+                self._held_inserts -= set(port_dict)
                 # Soak SFP insert events across various ports (updates port_dict)
                 _wrapper_soak_sfp_insert_event(self.sfp_insert_events, port_dict)
+                self._hold_inserts_until_evicted(port_dict)
             if not port_dict:
                 continue
             helper_logger.log_debug("Got event {} {} in state {}".format(status, port_dict, state))
@@ -661,12 +710,6 @@ class SfpStateUpdateTask(threading.Thread):
                     #   2. the state was init and transition to normal after got the event.
                     #      this is for the vendors who don't implement "system_not_ready/system_becom_ready" logic
                     # Per-port I/O can block while CMIS is verifying a later cage in the same batch.
-                    matured = {int(key) for key, value in port_dict.items()
-                               if value == sfp_status_helper.SFP_STATUS_INSERTED and int(key) in self._ended_lifetimes}
-                    for pport in sorted(matured):
-                        # An insert-only replacement never reaches the removal branch that drops the old decoder.
-                        self._remove_xcvr_api(pport)
-                    self._ended_lifetimes -= matured
                     self._notify_cmis_presence(port_dict, (sfp_status_helper.SFP_STATUS_INSERTED,))
                     logical_port_dict = {}
                     for key, value in port_dict.items():
@@ -1080,6 +1123,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         Returns:
             None
         """
+        self.absent_at_init = set()
         logical_port_list = port_mapping_data.logical_port_list
         for lport in logical_port_list:
             asic_index = port_mapping_data.get_asic_id_for_logical_port(lport)
@@ -1095,6 +1139,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             pport = pport_list[0]
 
             if not common._wrapper_get_presence(pport):
+                self.absent_at_init.add(pport)
                 self.log_notice(f"Remove stale transceiver info: Transceiver is absent for lport {lport}")
                 common.del_port_sfp_dom_info_from_db(lport, port_mapping_data, info_tables)
 
@@ -1136,12 +1181,22 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         # creating any worker threads
         self.namespaces = multi_asic.get_front_end_namespaces()
 
-        if all(common.is_fast_reboot_enabled(ns) for ns in self.namespaces):
+        fast_reboot = all(common.is_fast_reboot_enabled(ns) for ns in self.namespaces)
+        if fast_reboot:
             self.log_notice("Skip loading media_settings.json in case of fast-reboot")
         else:
             media_settings_parser.load_media_settings()
         # Fast-restored datapaths skip Apply, but later insertions and host Apply need module profiles.
-        optics_si_parser.load_optics_si_settings()
+        # On fast reboot a bad file must not stop retained datapaths from being monitored.
+        optics_si_parser.load_optics_si_settings(tolerate_errors=fast_reboot)
+
+        # A marker retained by an unclean restart can be for the current boot. Clear it before
+        # waiting for port configuration, even if CMIS management is disabled in this process.
+        # Rows of ports deleted while xcvrd was down are not in the current mapping.
+        self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
+        for status_tbl in self.xcvr_table_helper.status_sw_tbl.values():
+            for lport in status_tbl.getKeys():
+                status_tbl.hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
 
         # Make sure this daemon started after all port configured
         self.log_notice("XCVRD INIT: Wait for port config is done")
@@ -1157,14 +1212,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         # Initialize xcvr table helper. CPO platforms have ELS tables in addition to the common ones.
         if self.cpo_obj_dict:
             self.xcvr_table_helper = CpoXcvrTableHelper(self.namespaces)
-        else:
-            self.xcvr_table_helper = XcvrTableHelper(self.namespaces)
 
-        # Clear retained evidence even if CMIS management is disabled in this process.
-        # Rows of ports deleted while xcvrd was down are not in the current mapping.
-        for status_tbl in self.xcvr_table_helper.status_sw_tbl.values():
-            for lport in status_tbl.getKeys():
-                status_tbl.hdel(lport, common.CMIS_DEFAULT_ADOPTED_BOOT_ID)
         self.initialize_port_init_control_fields_in_port_table(port_mapping_data)
 
         # Remove the TRANSCEIVER_INFO table if the transceiver is absent.
@@ -1236,6 +1284,9 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         cmis_manager = None
         if self.sfp_obj_dict and not self.skip_cmis_mgr:
             cmis_manager = CmisManagerTask(self.namespaces, port_mapping_data, self.sfp_obj_dict, self.stop_event, skip_cmis_mgr=self.skip_cmis_mgr)
+            # A module inserted after the cleanup saw the cage empty is not a startup module.
+            cmis_manager.revoke_absent_startup_modules(sorted(getattr(self, 'absent_at_init', ())),
+                                                       port_mapping_data, cmis_manager.xcvr_table_helper)
             cmis_manager.start()
             self.threads.append(cmis_manager)
 
@@ -1283,6 +1334,8 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             if cmis_manager is not None:
                 sfp_state_update.cmis_presence_callback = cmis_manager.on_physical_presence_events
                 sfp_state_update.cmis_absence_callback = cmis_manager.revoke_absent_startup_modules
+                sfp_state_update.cmis_identity_callback = cmis_manager.end_changed_startup_modules
+                sfp_state_update.cmis_evict_callback = cmis_manager.evict_xcvr_api
             sfp_state_update.start()
             self.threads.append(sfp_state_update)
         else:

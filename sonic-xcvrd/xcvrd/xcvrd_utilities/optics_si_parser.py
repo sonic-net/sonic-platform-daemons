@@ -7,6 +7,8 @@ from xcvrd import xcvrd
 from . import common
 
 g_optics_si_dict = {}
+# Set when a tolerated load fails: profile-dependent programming is unavailable, not empty.
+g_optics_si_load_error = None
 
 SYSLOG_IDENTIFIER = "xcvrd"
 helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -227,8 +229,10 @@ def fetch_optics_si_setting(physical_port, lane_speed, sfp):
     optics_si = get_optics_si_settings_value(physical_port, lane_speed, vendor_key, vendor_name)
     return optics_si
 
-def load_optics_si_settings():
-    global g_optics_si_dict
+def load_optics_si_settings(tolerate_errors=False):
+    global g_optics_si_dict, g_optics_si_load_error
+    g_optics_si_dict = {}
+    g_optics_si_load_error = None
     (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
 
     # Support to fetch optics_si_settings.json both from platform folder and HWSKU folder
@@ -243,8 +247,21 @@ def load_optics_si_settings():
         helper_logger.log_info("No optics SI file exists")
         return {}
 
-    with open(optics_si_settings_file_path, "r") as optics_si_file:
-        g_optics_si_dict = json.load(optics_si_file)
+    try:
+        with open(optics_si_settings_file_path, "r") as optics_si_file:
+            settings = json.load(optics_si_file)
+        if not isinstance(settings, dict):
+            raise ValueError("top level is {}, not an object".format(type(settings).__name__))
+        g_optics_si_dict = settings
+    except (OSError, ValueError) as e:
+        if not tolerate_errors:
+            raise
+        g_optics_si_load_error = e
+        helper_logger.log_error("Failed to load {}, module SI programming is unavailable: {}".format(
+            optics_si_settings_file_path, repr(e)))
+
+def optics_si_load_failed():
+    return g_optics_si_load_error is not None
 
 def optics_si_present():
     if g_optics_si_dict:

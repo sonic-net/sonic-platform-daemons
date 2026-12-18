@@ -7,6 +7,7 @@
 
 try:
     import queue
+    import struct
     import threading
     import time
     import datetime
@@ -47,6 +48,9 @@ class ModuleLifetimeEnded(Exception):
 class CmisManagerTask(threading.Thread):
 
     CMIS_MAX_RETRIES     = 3
+    # After a confirmed insertion, wait this long for a readable xcvr API before skipping CMIS.
+    # It covers two of the SFP task's 60 s EEPROM retries, so CMIS does not give up before them.
+    CMIS_API_READY_TIMEOUT_SECS = 130
     CMIS_DEF_EXPIRED     = 60 # seconds, default expiration time
     CMIS_MODULE_TYPES    = ['QSFP-DD', 'QSFP_DD', 'OSFP', 'OSFP-8X', 'QSFP+C', 'CPO']
     CMIS_MAX_HOST_LANES    = 8
@@ -76,6 +80,11 @@ class CmisManagerTask(threading.Thread):
         # blocked from hardware writes until the CMIS worker handles its matching insertion.
         self._lifetime_ends = {}
         self._write_gates = {}
+        # Cages whose decoder eviction waits for the write in progress on them.
+        self._pending_evictions = set()
+        # Cages seen empty without a later lifetime end. A first-sample insertion of such a
+        # cage, raw or soaked, is a new lifetime rather than inventory.
+        self._absences = set()
         self.isPortInitDone = False
         self.isPortConfigDone = False
         self.skip_cmis_mgr = skip_cmis_mgr
@@ -136,15 +145,53 @@ class CmisManagerTask(threading.Thread):
         modules = {}
         for pport, device in self.port_obj_dict.items():
             try:
-                if device.get_presence() is True:
-                    modules[pport] = None
-                    # Fast restore needs the identity even when adoption has no boot ID.
-                    modules[pport] = self._read_module_identity(pport, device.get_xcvr_api())
-            # Platform API factories can raise decode, parse or short-read errors for one cage.
+                present = device.get_presence() is True
             except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
                     TypeError, ValueError) as e:
-                self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, repr(e)))
+                self.log_notice("Cannot read startup presence on physical port {}: {}".format(pport, repr(e)))
+                continue
+            if present:
+                # Fast restore needs the identity even when adoption has no boot ID.
+                modules[pport] = self._probe_identity(pport)
+            else:
+                self._absences.add(pport)
         return modules
+
+    def _probe_identity(self, pport):
+        """Read the module identity through the cage's current xcvr API."""
+        try:
+            return self._read_module_identity(pport, self.port_obj_dict[pport].get_xcvr_api())
+        # Platform API factories can raise decode, parse or short-read errors for one cage.
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                TypeError, ValueError) as e:
+            self.log_notice("Cannot read startup module on physical port {}: {}".format(pport, repr(e)))
+            return None
+
+    def _remove_xcvr_api(self, pport):
+        try:
+            self.port_obj_dict[pport].remove_xcvr_api()
+        except (AttributeError, NotImplementedError) as e:
+            self.log_error("Failed to remove xcvr api for physical port {}: {}".format(pport, e))
+
+    def evict_xcvr_api(self, pport, defer=True):
+        """Drop the cached decoder so the next get_xcvr_api() decodes the current module.
+
+        Never waits. If a write is in progress on the cage, return False. With defer, the writer
+        evicts when it ends; it is the CMIS worker, so this is before it can release the cage.
+        Without defer, the caller must not use the cage's decoder and retries later.
+        """
+        with self._adoption_lock:
+            gate = self._write_gate(pport)
+            if not gate.acquire(blocking=False):
+                if defer:
+                    self._pending_evictions.add(pport)
+                return False
+            try:
+                self._pending_evictions.discard(pport)
+                self._remove_xcvr_api(pport)
+            finally:
+                gate.release()
+        return True
 
     def _read_module_identity(self, pport, api):
         if not isinstance(api, CmisApi):
@@ -169,7 +216,9 @@ class CmisManagerTask(threading.Thread):
                     or not any(c.isalnum() and c != '0' for c in serial)):
                 return None
             return oui, serial
-        except (AttributeError, KeyError, NotImplementedError, OSError, RuntimeError, TypeError, ValueError) as e:
+        # The optoe reader raises IndexError when the page-select byte is missing.
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, RuntimeError,
+                TypeError, ValueError) as e:
             self.log_notice("Cannot read CMIS identity for physical port {}: {}".format(pport, repr(e)))
             return None
 
@@ -197,7 +246,11 @@ class CmisManagerTask(threading.Thread):
         if self._read_module_identity(pport, port['api']) == identity:
             return True
         self._end_startup_module(pport, lport)
-        return False
+        # The cached decoder can belong to the previous module. Retry this step with a new one.
+        # This worker is the only writer: the gate is held at most for another eviction.
+        with self._write_gate(pport):
+            self._remove_xcvr_api(pport)
+        raise ModuleLifetimeEnded(lport)
 
     def _end_startup_module(self, pport, keep=None):
         """Revoke the cage's startup proof and restart its adopted ports other than keep."""
@@ -212,28 +265,74 @@ class CmisManagerTask(threading.Thread):
     def revoke_absent_startup_modules(self, pports, port_mapping, tables):
         """Revoke proof for cages another task observed empty; the CMIS worker restarts adopted ports."""
         with self._adoption_lock:
+            self._record_absences(pports)
             absent = [p for p in pports if p in self._startup_modules]
             self._revoke_startup_modules(absent, tables, port_mapping)
             for pport in absent:
                 # No REMOVED latch: the module may already be back without a platform edge.
                 self._physical_presence_events.put((pport, None, None))
 
-    def on_physical_presence_events(self, events, port_mapping, tables):
-        """Revoke proof and block the cage for the batch, then hand off state changes to the CMIS thread."""
-        removed = {pport for pport, status in events if status == sfp_status_helper.SFP_STATUS_REMOVED}
+    def _record_absences(self, pports):
+        # Caller holds the publication lock.
+        self._absences.update(pports)
+
+    def _changed_startup_modules(self, pports):
+        """Return the startup cages in pports whose fresh identity differs. Reads hardware; no lock held."""
         with self._adoption_lock:
+            startup = {pport: self._startup_modules.get(pport) for pport in pports}
+        return {pport for pport, identity in startup.items()
+                if identity is not None and self._probe_identity(pport) != identity}
+
+    def end_changed_startup_modules(self, pports, port_mapping, tables):
+        """Before the SFP task reads startup inventory, evict decoders of modules changed since the probe."""
+        changed = self._changed_startup_modules(pports)
+        for pport in sorted(changed):
+            self.log_notice("Physical port {}: module changed since startup".format(pport))
+            # Before the polling loop: wait for at most the write in progress on this cage.
+            with self._write_gate(pport):
+                self._remove_xcvr_api(pport)
+        with self._adoption_lock:
+            changed = {p for p in changed if p in self._startup_modules}
+            self._revoke_startup_modules(changed, tables, port_mapping)
+            for pport in sorted(changed):
+                # No lifetime end: there may be no later platform edge. Restart adopted ports.
+                self._physical_presence_events.put((pport, None, None))
+        return changed
+
+    def on_physical_presence_events(self, events, port_mapping, tables, inventory=None, soaked=None):
+        """Revoke proof and block the cage for the batch, then hand off state changes to the CMIS thread.
+
+        inventory holds the first platform sample's raw insertions; one after a recorded absence is a
+        new lifetime. soaked holds matured insertions without a lifetime end, i.e. that inventory; one
+        after an absence seen during its soak, or with a changed startup identity, is a new lifetime.
+        Return the cages whose lifetime ended. The SFP task evicts their decoders before it reports
+        the insertion that releases them.
+        """
+        removed = {pport for pport, status in events if status == sfp_status_helper.SFP_STATUS_REMOVED}
+        soaked = set(soaked or ())
+        # Fresh read on the SFP thread, after the insert soak and before it reads the inventory.
+        changed = self._changed_startup_modules(soaked)
+        with self._adoption_lock:
+            gaps = set(inventory or ()) & self._absences
+            changed = {p for p in changed if p in self._startup_modules} | (soaked & self._absences)
+            changed -= set(self._lifetime_ends)
+            for pport in sorted(changed):
+                self.log_notice("Physical port {}: module changed since startup".format(pport))
+            ended = removed | gaps | changed
+            self._absences -= ended
             # Block CMIS writes for the whole batch before proof cleanup can wait on Redis.
-            for pport in removed:
+            for pport in ended:
                 self._lifetime_ends[pport] = self._lifetime_ends.get(pport, 0) + 1
-            self._revoke_startup_modules(removed, tables, port_mapping)
+            self._revoke_startup_modules(ended, tables, port_mapping)
+            for pport in sorted(gaps | changed):
+                self._physical_presence_events.put(
+                    (pport, sfp_status_helper.SFP_STATUS_REMOVED, self._lifetime_ends[pport]))
             for pport, status in events:
                 # An insertion releases only the lifetime end it follows, not a newer removal.
                 self._physical_presence_events.put((pport, status, self._lifetime_ends.get(pport)))
-        # Before acknowledging, wait outside the global lock for a write admitted before the block.
-        # The gate is reentrant for a removal reported from within a write on the same thread.
-        for pport in sorted(removed):
-            with self._write_gate(pport):
-                pass
+        # A write admitted before the block may still be in progress. Do not wait for it here:
+        # the poller must see other cages. Decoder eviction for this cage waits for that write.
+        return ended
 
     def _lifetime_ended(self, lport):
         """Return whether the SFP task reported a lifetime end that the CMIS worker has not released."""
@@ -243,14 +342,26 @@ class CmisManagerTask(threading.Thread):
         return False
 
     def _write_gate(self, pport):
-        return self._write_gates.setdefault(pport, threading.RLock())
+        return self._write_gates.setdefault(pport, threading.Lock())
 
     def _write(self, lport, write, *args, **kwargs):
         """Do one CMIS write unless the module lifetime ended. Only the cage gate is held over the write."""
-        with self._write_gate(self.port_dict[lport].get('index')):
+        pport = self.port_dict[lport].get('index')
+        gate = self._write_gate(pport)
+        gate.acquire()
+        try:
             if self._lifetime_ended(lport):
                 raise ModuleLifetimeEnded(lport)
             return write(*args, **kwargs)
+        finally:
+            # Release under the publication lock so a deferred eviction cannot be missed.
+            with self._adoption_lock:
+                try:
+                    if pport in self._pending_evictions:
+                        self._pending_evictions.discard(pport)
+                        self._remove_xcvr_api(pport)
+                finally:
+                    gate.release()
 
     def _handle_physical_presence_events(self):
         # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.
@@ -274,8 +385,12 @@ class CmisManagerTask(threading.Thread):
                     if self._lifetime_ends.get(pport) != ends:
                         continue
                     del self._lifetime_ends[pport]
+                deadline = time.monotonic() + self.CMIS_API_READY_TIMEOUT_SECS
                 for lport, info in self.port_dict.items():
                     if info.get('index') == pport:
+                        # The new module's EEPROM can still be unreadable, and an unchanged
+                        # TRANSCEIVER_INFO SET is filtered as a duplicate. Retry the API here.
+                        info['api_deadline'] = deadline
                         self.force_cmis_reinit(lport)
 
     def update_port_transceiver_status_table_sw_cmis_state(self, lport, cmis_state_to_set, *, default_adopted=False):
@@ -788,10 +903,13 @@ class CmisManagerTask(threading.Thread):
 
             if port.get('tx_power') and port['tx_power'] != api.get_tx_config_power():
                 return "configured TX power does not match"
+            if not restoring and optics_si_parser.optics_si_load_failed():
+                return "module optics SI settings failed to load"
             if not restoring and optics_si_parser.optics_si_present():
                 lane_speed = port['speed'] // 1000 // port['host_lane_count']
                 vendor = optics_si_parser.get_module_vendor_key(port['pport'], port['sfp'])
-                if not vendor or not all(vendor):
+                # A blank part number gives a key of just the vendor name and a dash.
+                if not vendor or not all(vendor) or vendor[0] == vendor[1] + '-':
                     return "module identity unavailable for optics SI lookup"
                 settings = optics_si_parser.get_optics_si_settings_value(port['pport'], lane_speed, *vendor)
                 if not isinstance(settings, dict):
@@ -835,7 +953,9 @@ class CmisManagerTask(threading.Thread):
                             if side == 'Tx' and not value and not restoring:
                                 return "{} muted or invalid at cold discovery".format(key)
             return None
-        except (AttributeError, KeyError, NotImplementedError, OSError, TypeError, ValueError) as e:
+        # Short reads raise IndexError (optoe page select) or struct.error (fixed-size string fields).
+        except (AttributeError, IndexError, KeyError, NotImplementedError, OSError, TypeError, ValueError,
+                struct.error) as e:
             return "unable to verify default CMIS datapath: {}".format(str(e) or type(e).__name__)
 
     @staticmethod
@@ -1546,6 +1666,12 @@ class CmisManagerTask(threading.Thread):
                             else:
                                 self.log_notice("{} configured laser frequency {} GHz".format(lport, freq))
 
+                    if optics_si_parser.optics_si_load_failed():
+                        # Applying without the profile would treat it as empty.
+                        self.log_error("{}: optics SI settings failed to load, not applying "
+                                       "application".format(lport))
+                        self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)
+                        return
                     # Stage custom SI settings
                     if optics_si_parser.optics_si_present():
                         optics_si_dict = {}
@@ -1716,13 +1842,19 @@ class CmisManagerTask(threading.Thread):
         present = sfp.get_presence()
         if present is not True:
             self._end_startup_module(pport, lport)
+            with self._adoption_lock:
+                self._record_absences((pport,))
         if not present or pport in self._lifetime_ends:
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
         try:
             # Skip if XcvrApi is not supported
             api = sfp.get_xcvr_api()
+            deadline = self.port_dict[lport].pop('api_deadline', None)
             if api is None:
+                if deadline is not None and time.monotonic() < deadline:
+                    self.port_dict[lport]['api_deadline'] = deadline
+                    return
                 self.log_error("{}: skipping CMIS state machine since no xcvr api!!!".format(lport))
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
                 return
