@@ -4637,6 +4637,55 @@ class TestXcvrdScript(object):
         assert seen == [{1: 1, 2: 1}]
         api.set_application.assert_not_called()
 
+    def test_CmisManagerTask_removal_waits_for_admitted_write(self, default_datapath):
+        task, api, _ = default_datapath
+        order = []
+        checked, resume, revoked = threading.Event(), threading.Event(), threading.Event()
+        lifetime_ended, revoke = task._lifetime_ended, task._revoke_startup_modules
+
+        def paused_check(lport):
+            ended = lifetime_ended(lport)
+            order.append('checked')
+            checked.set()
+            resume.wait(5)
+            return ended
+
+        def signalled_revoke(*args):
+            revoke(*args)
+            revoked.set()
+
+        task._lifetime_ended = paused_check
+        task._revoke_startup_modules = signalled_revoke
+        assert 1 in task._startup_modules
+        api.set_application.side_effect = lambda *args: order.append('method entered')
+        args = (PortMapping(), task.xcvr_table_helper)
+        writer = threading.Thread(target=task._write, args=('Ethernet0', api.set_application, 0xf0, 1, 0))
+        remover = threading.Thread(target=lambda: (
+            task.on_physical_presence_events([(1, SFP_STATUS_REMOVED)], *args),
+            order.append('removal acknowledged')))
+        other = threading.Thread(target=task.on_physical_presence_events, args=([(2, SFP_STATUS_REMOVED)],) + args)
+        try:
+            writer.start()
+            assert checked.wait(5)
+            remover.start()
+            # Proof is revoked before the removal waits for the admitted write.
+            assert revoked.wait(5)
+            assert 1 not in task._startup_modules and 1 in task._lifetime_ends
+            # Another cage is not delayed by the admitted write.
+            other.start()
+            other.join(5)
+            assert not other.is_alive()
+            assert order == ['checked']
+        finally:
+            resume.set()
+            for thread in (writer, remover, other):
+                if thread.is_alive():
+                    thread.join(5)
+        assert order == ['checked', 'method entered', 'removal acknowledged']
+        with pytest.raises(ModuleLifetimeEnded):
+            task._write('Ethernet0', api.set_application, 0xf0, 1, 0)
+        api.set_application.assert_called_once()
+
     @pytest.mark.parametrize("reader, key, value", [
         ('get_config_datapath_hostlane_status', 'ConfigStatusLane6', 'ConfigInProgress'),
         ('get_config_datapath_hostlane_status', 'ConfigStatusLane6', 'ConfigRejected'),
@@ -8252,17 +8301,20 @@ class TestXcvrdScript(object):
         task.cmis_presence_callback.assert_called_once_with(
             [(OWNED_PORT, SFP_STATUS_INSERTED)], task.port_mapping, task.xcvr_table_helper)
 
-    @pytest.mark.parametrize("polls, calls", [
+    @pytest.mark.parametrize("gap, polls, calls", [
         # A platform that announces present modules on its first poll, then reports a real swap.
-        ([(0, {'1': SFP_STATUS_INSERTED}), (0.5, {}), (2.5, {}), (50, {'1': SFP_STATUS_INSERTED}),
-          (51, {'1': SFP_STATUS_INSERTED}), (52, {}), (53.5, {})],
+        (False, [(0, {'1': SFP_STATUS_INSERTED}), (0.5, {}), (2.5, {}), (50, {'1': SFP_STATUS_INSERTED}),
+                 (51, {'1': SFP_STATUS_INSERTED}), (52, {}), (53.5, {})],
          # First-poll inventory keeps its decoder; the replacement drops it before CMIS or inventory use it.
          [(2.5, SFP_STATUS_INSERTED), (2.5, 'read'), (50, SFP_STATUS_REMOVED),
           (53.5, 'evict'), (53.5, SFP_STATUS_INSERTED), (53.5, 'read')]),
         # A platform that filters its first sample: a later insert-only change is a new module lifetime.
-        ([(0, {}), (100, {'1': SFP_STATUS_INSERTED}), (101, {}), (103, {})],
+        (False, [(0, {}), (100, {'1': SFP_STATUS_INSERTED}), (101, {}), (103, {})],
          [(100, SFP_STATUS_REMOVED), (103, 'evict'), (103, SFP_STATUS_INSERTED), (103, 'read')]),
-    ], ids=['announce-first-poll', 'insert-only'])
+        # The SFP task saw the cage empty before its first poll, so a first-poll insertion is a new lifetime.
+        (True, [(0, {'1': SFP_STATUS_INSERTED}), (0.5, {}), (2.5, {})],
+         [(0, SFP_STATUS_REMOVED), (2.5, 'evict'), (2.5, SFP_STATUS_INSERTED), (2.5, 'read')]),
+    ], ids=['announce-first-poll', 'insert-only', 'inventory-gap'])
     @patch('xcvrd.xcvrd.MGMT_INIT_TIME_DELAY_SECS', 2)
     @patch('xcvrd.xcvrd_utilities.port_event_helper.subscribe_port_config_change', MagicMock(return_value=(None, None)))
     @patch('xcvrd.xcvrd_utilities.port_event_helper.handle_port_config_change', MagicMock())
@@ -8270,7 +8322,7 @@ class TestXcvrdScript(object):
     @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_media_setting', MagicMock())
     @patch('xcvrd.xcvrd.SfpStateUpdateTask.post_port_info_to_db', MagicMock())
     @patch('xcvrd.xcvrd_utilities.common.update_port_transceiver_status_table_sw', MagicMock())
-    def test_SfpStateUpdateTask_insertion_soak_revokes_before_reinit(self, polls, calls):
+    def test_SfpStateUpdateTask_insertion_soak_revokes_before_reinit(self, gap, polls, calls):
         mapping = PortMapping()
         mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
         device = MagicMock()
@@ -8302,6 +8354,8 @@ class TestXcvrdScript(object):
             return True, dict(events), {}
 
         sfp._get_port_change_event = poll
+        if gap:
+            sfp._report_absent(1, mapping)
         clock = MagicMock()
         clock.time.side_effect = lambda: now[0]
         with patch('xcvrd.xcvrd.time', clock), patch('xcvrd.xcvrd_utilities.common.get_port_device', return_value=device):

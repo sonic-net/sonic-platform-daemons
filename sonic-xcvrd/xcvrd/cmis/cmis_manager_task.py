@@ -75,6 +75,7 @@ class CmisManagerTask(threading.Thread):
         # Physical port -> count of lifetime ends reported by the SFP task. A cage stays
         # blocked from hardware writes until the CMIS worker handles its matching insertion.
         self._lifetime_ends = {}
+        self._write_gates = {}
         self.isPortInitDone = False
         self.isPortConfigDone = False
         self.skip_cmis_mgr = skip_cmis_mgr
@@ -228,6 +229,11 @@ class CmisManagerTask(threading.Thread):
             for pport, status in events:
                 # An insertion releases only the lifetime end it follows, not a newer removal.
                 self._physical_presence_events.put((pport, status, self._lifetime_ends.get(pport)))
+        # Before acknowledging, wait outside the global lock for a write admitted before the block.
+        # The gate is reentrant for a removal reported from within a write on the same thread.
+        for pport in sorted(removed):
+            with self._write_gate(pport):
+                pass
 
     def _lifetime_ended(self, lport):
         """Return whether the SFP task reported a lifetime end that the CMIS worker has not released."""
@@ -236,11 +242,15 @@ class CmisManagerTask(threading.Thread):
             return True
         return False
 
+    def _write_gate(self, pport):
+        return self._write_gates.setdefault(pport, threading.RLock())
+
     def _write(self, lport, write, *args, **kwargs):
-        """Do one CMIS write unless the module lifetime ended. No lock is held over the write."""
-        if self._lifetime_ended(lport):
-            raise ModuleLifetimeEnded(lport)
-        return write(*args, **kwargs)
+        """Do one CMIS write unless the module lifetime ended. Only the cage gate is held over the write."""
+        with self._write_gate(self.port_dict[lport].get('index')):
+            if self._lifetime_ended(lport):
+                raise ModuleLifetimeEnded(lport)
+            return write(*args, **kwargs)
 
     def _handle_physical_presence_events(self):
         # Inventory DEL/SET also occurs on breakout and can be coalesced by Redis.

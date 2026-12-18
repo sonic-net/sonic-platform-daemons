@@ -184,6 +184,7 @@ class SfpStateUpdateTask(threading.Thread):
         self._presence_sampled = False
         # Physical ports whose module lifetime end was reported and no insertion has matured since.
         self._ended_lifetimes = set()
+        self._inventory_gaps = set()
         self.namespaces = namespaces
         self.port_obj_dict = port_obj_dict
         self.logger = syslogger.SysLogger(self.SYSLOG_IDENTIFIER, enable_runtime_config=True)
@@ -361,13 +362,15 @@ class SfpStateUpdateTask(threading.Thread):
         """Report raw removals and post-inventory insertions before the insert soak."""
         first_sample = not self._presence_sampled
         self._presence_sampled = True
+        gaps, self._inventory_gaps = self._inventory_gaps, set()
         ends = {}
         for key, status in port_dict.items():
             # The first sample is inventory: some platforms announce every present module there.
             if not self._is_owned_physical_port(int(key)):
                 continue
             if status == sfp_status_helper.SFP_STATUS_REMOVED or (
-                    status == sfp_status_helper.SFP_STATUS_INSERTED and not first_sample):
+                    status == sfp_status_helper.SFP_STATUS_INSERTED and (
+                        not first_sample or int(key) in gaps)):
                 if int(key) not in self._ended_lifetimes:
                     ends[key] = sfp_status_helper.SFP_STATUS_REMOVED
         self._ended_lifetimes.update(int(key) for key in ends)
@@ -375,6 +378,9 @@ class SfpStateUpdateTask(threading.Thread):
 
     def _report_absent(self, physical_port, port_mapping):
         """Revoke startup proof as soon as a cage is observed empty."""
+        if not self._presence_sampled:
+            # A first-poll insertion after this gap is a new module lifetime, not inventory.
+            self._inventory_gaps.add(physical_port)
         if self.cmis_absence_callback is not None:
             self.cmis_absence_callback((physical_port,), port_mapping, self.xcvr_table_helper)
 
