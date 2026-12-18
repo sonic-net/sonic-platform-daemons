@@ -291,6 +291,7 @@ class SfpStateUpdateTask(threading.Thread):
                 break
 
             if not common._wrapper_get_presence(physical_port):
+                self._report_absent(physical_port, port_mapping)
                 helper_logger.log_notice("Transceiver not present in port {}".format(logical_port_name))
                 continue
 
@@ -363,12 +364,25 @@ class SfpStateUpdateTask(threading.Thread):
         ends = {}
         for key, status in port_dict.items():
             # The first sample is inventory: some platforms announce every present module there.
+            if not self._is_owned_physical_port(int(key)):
+                continue
             if status == sfp_status_helper.SFP_STATUS_REMOVED or (
                     status == sfp_status_helper.SFP_STATUS_INSERTED and not first_sample):
                 if int(key) not in self._ended_lifetimes:
                     ends[key] = sfp_status_helper.SFP_STATUS_REMOVED
         self._ended_lifetimes.update(int(key) for key in ends)
         self._notify_cmis_presence(ends, (sfp_status_helper.SFP_STATUS_REMOVED,))
+
+    def _report_absent(self, physical_port, port_mapping):
+        """Revoke startup proof as soon as a cage is observed empty."""
+        if self.cmis_absence_callback is not None:
+            self.cmis_absence_callback((physical_port,), port_mapping, self.xcvr_table_helper)
+
+    def _remove_xcvr_api(self, physical_port):
+        try:
+            common.get_port_device(physical_port).remove_xcvr_api()
+        except (NotImplementedError, AttributeError) as e:
+            helper_logger.log_error(f"Failed to remove xcvr api for port {physical_port}: {str(e)}")
 
     def _owns_all_physical_ports(self, logical_port_name, physical_port_list):
         """Return whether this task is responsible for every physical port in physical_port_list"""
@@ -458,7 +472,6 @@ class SfpStateUpdateTask(threading.Thread):
     # Init TRANSCEIVER_STATUS_SW table
     def _init_port_sfp_status_sw_tbl(self, port_mapping, xcvr_table_helper, stop_event=threading.Event()):
         # Init TRANSCEIVER_STATUS_SW table
-        absent = set()
         logical_port_list = port_mapping.logical_port_list
         for logical_port_name in logical_port_list:
             if stop_event.is_set():
@@ -486,13 +499,10 @@ class SfpStateUpdateTask(threading.Thread):
                     break
 
                 if not common._wrapper_get_presence(physical_port):
-                    absent.add(physical_port)
+                    self._report_absent(physical_port, port_mapping)
                     common.update_port_transceiver_status_table_sw(logical_port_name, xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_REMOVED)
                 else:
                     common.update_port_transceiver_status_table_sw(logical_port_name, xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_INSERTED)
-
-        if absent and self.cmis_absence_callback is not None:
-            self.cmis_absence_callback(absent, port_mapping, xcvr_table_helper)
 
     def init(self):
         port_mapping_data = port_event_helper.get_port_mapping(self.namespaces)
@@ -645,8 +655,12 @@ class SfpStateUpdateTask(threading.Thread):
                     #   2. the state was init and transition to normal after got the event.
                     #      this is for the vendors who don't implement "system_not_ready/system_becom_ready" logic
                     # Per-port I/O can block while CMIS is verifying a later cage in the same batch.
-                    self._ended_lifetimes.difference_update(
-                        int(key) for key, value in port_dict.items() if value == sfp_status_helper.SFP_STATUS_INSERTED)
+                    matured = {int(key) for key, value in port_dict.items()
+                               if value == sfp_status_helper.SFP_STATUS_INSERTED and int(key) in self._ended_lifetimes}
+                    for pport in sorted(matured):
+                        # An insert-only replacement never reaches the removal branch that drops the old decoder.
+                        self._remove_xcvr_api(pport)
+                    self._ended_lifetimes -= matured
                     self._notify_cmis_presence(port_dict, (sfp_status_helper.SFP_STATUS_INSERTED,))
                     logical_port_dict = {}
                     for key, value in port_dict.items():
@@ -696,11 +710,7 @@ class SfpStateUpdateTask(threading.Thread):
                                     transceiver_dict.clear()
                             elif value == sfp_status_helper.SFP_STATUS_REMOVED:
                                 # Remove the API object for this physical port
-                                try:
-                                    device = common.get_port_device(int(key))
-                                    device.remove_xcvr_api()
-                                except (NotImplementedError, AttributeError) as e:
-                                    helper_logger.log_error(f"Failed to remove xcvr api for port {key}: {str(e)}")
+                                self._remove_xcvr_api(int(key))
                                 helper_logger.log_notice("{}: Got SFP removed event".format(logical_port))
                                 state_port_table = self.xcvr_table_helper.get_state_port_tbl(asic_index)
                                 state_port_table.set(logical_port, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY, NPU_SI_SETTINGS_DEFAULT_VALUE)])
