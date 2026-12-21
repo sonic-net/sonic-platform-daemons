@@ -312,7 +312,7 @@ class FanUpdater(logger.Logger):
         self.chassis = chassis
         self.task_stopping_event = task_stopping_event
         self.fan_status_dict = {}
-        state_db = daemon_base.db_connect("STATE_DB")
+        state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
         self.table = swsscommon.Table(state_db, FanUpdater.FAN_INFO_TABLE_NAME)
         self.drawer_table = swsscommon.Table(state_db, FanUpdater.FAN_DRAWER_INFO_TABLE_NAME)
         self.phy_entity_table = swsscommon.Table(state_db, PHYSICAL_ENTITY_INFO_TABLE)
@@ -629,12 +629,12 @@ class LiquidCoolingUpdater(threading.Thread, logger.Logger):
         self.last_test_leak = None
         self.last_sensor_fvs: Dict[str, tuple] = {}
 
-        state_db = daemon_base.db_connect("STATE_DB")
+        state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
         self.sensor_table = swsscommon.Table(state_db, LiquidCoolingUpdater.LIQUID_COOLING_INFO_TABLE_NAME)
         self.system_table = swsscommon.Table(state_db, LiquidCoolingUpdater.SYSTEM_LEAK_STATUS_TABLE_NAME)
 
         # CONFIG_DB handle for the optional user override of MIN-N.
-        config_db = daemon_base.db_connect("CONFIG_DB")
+        config_db = daemon_base.db_connect("CONFIG_DB", use_tcp=False)
         self.policy_table = swsscommon.Table(config_db, LiquidCoolingUpdater.LEAK_CONTROL_POLICY_TABLE_NAME)
 
         # Update the profiles in the state DB. This only needs to be done at startup.
@@ -1108,7 +1108,7 @@ class TemperatureUpdater(logger.Logger):
         self.chassis = chassis
         self.task_stopping_event = task_stopping_event
         self.temperature_status_dict = {}
-        state_db = daemon_base.db_connect("STATE_DB")
+        state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
         self.table = swsscommon.Table(state_db, TemperatureUpdater.TEMPER_INFO_TABLE_NAME)
         self.phy_entity_table = swsscommon.Table(state_db, PHYSICAL_ENTITY_INFO_TABLE)
         self.chassis_table = None

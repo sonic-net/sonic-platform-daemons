@@ -11,9 +11,9 @@ import time
 import traceback
 
 if sys.version_info >= (3, 3):
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import MagicMock, call, patch
 else:
-    from mock import MagicMock, patch
+    from mock import MagicMock, call, patch
 
 
 daemon_base.db_connect = MagicMock()
@@ -35,6 +35,17 @@ os.environ["YCABLE_UNIT_TESTING"] = "1"
 
 
 class TestYcableScript(object):
+
+    @patch("sonic_py_common.multi_asic.get_front_end_namespaces", return_value=["asic0", "asic1"])
+    @patch("sonic_py_common.multi_asic.is_multi_asic", return_value=True)
+    @patch.object(daemon_base, "db_connect")
+    def test_log_configuration_authenticates_each_namespace(self, connect, _is_multi_asic, _namespaces):
+        y_cable_table_helper.DaemonYcableTableHelper()
+
+        assert [connection for connection in connect.call_args_list if connection.args[0] == "CONFIG_DB"] == [
+            call("CONFIG_DB", "asic0", use_tcp=False, authenticate=True),
+            call("CONFIG_DB", "asic1", use_tcp=False, authenticate=True),
+        ]
 
     @patch("time.sleep", side_effect=Exception("Ignore it for just breaking the thread"))
     def test_ycable_info_helper_class_run(self, mocked_sleep):
@@ -272,19 +283,21 @@ class TestYcableScript(object):
 
         assert(rc == 0)
 
-    @patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', MagicMock(return_value=('/tmp', None)))
-    @patch('swsscommon.swsscommon.WarmStart', MagicMock())
-    @patch('ycable.ycable.platform_sfputil', MagicMock())
-    @patch('ycable.ycable.DaemonYcable.load_platform_util', MagicMock())
-    def test_DaemonYcable_init_deinit(self):
+    @patch('sonic_py_common.multi_asic.is_multi_asic', MagicMock(return_value=False))
+    @patch('ycable.ycable_utilities.y_cable_helper.init_ports_status_for_y_cable', MagicMock())
+    @patch('sonic_platform_base.sonic_sfp.sfputilhelper.SfpUtilHelper')
+    @patch('sonic_py_common.device_info.get_path_to_port_config_file', return_value='/tmp/port_config.ini')
+    def test_DaemonYcable_init_deinit(self, mock_port_config, mock_sfputil):
         ycable = DaemonYcable(SYSLOG_IDENTIFIER)
-        ycable.init()
+        metadata = ycable.table_helper.get_metadata_tbl()[0]
+        with patch.object(metadata, 'get', return_value=(True, [('platform', 'x86_64-kvm_x86_64-r0')])):
+            ycable.init()
+        mock_port_config.assert_called_once_with(use_tcp=False)
+        mock_sfputil.return_value.read_porttab_mappings.assert_called_once_with('/tmp/port_config.ini', 0)
         ycable.deinit()
         sig = "event"
         frame = MagicMock()
         ycable.signal_handler(sig, frame)
-        # TODO: fow now we only simply call ycable.init/deinit without any further check, it only makes sure that
-        # ycable.init/deinit will not raise unexpected exception. In future, probably more check will be added
 
     @patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', MagicMock(return_value=('/tmp', None)))
     @patch('swsscommon.swsscommon.WarmStart', MagicMock())

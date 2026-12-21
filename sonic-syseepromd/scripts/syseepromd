@@ -61,7 +61,7 @@ class DaemonSyseeprom(daemon_base.DaemonBase):
 
             # If we didn't successfully load the class from the sonic_platform package, try loading the old plugin
             try:
-                self.eeprom = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                self.eeprom = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
             except Exception as e:
                 self.log_error("Failed to load platform-specific eeprom from deprecated plugin: {}".format(repr(e)))
 
@@ -69,7 +69,7 @@ class DaemonSyseeprom(daemon_base.DaemonBase):
             sys.exit(ERR_EEPROM_LOAD)
 
         # Connect to STATE_DB
-        state_db = daemon_base.db_connect("STATE_DB")
+        state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
         self.eeprom_tbl = swsscommon.Table(state_db, EEPROM_TABLE_NAME)
         self.eepromtbl_keys = []
 

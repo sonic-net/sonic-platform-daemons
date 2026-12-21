@@ -229,7 +229,7 @@ def fetch_optics_si_setting(physical_port, lane_speed, sfp):
 
 def load_optics_si_settings():
     global g_optics_si_dict
-    (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
+    (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs(use_tcp=False)
 
     # Support to fetch optics_si_settings.json both from platform folder and HWSKU folder
     optics_si_settings_file_path_platform = os.path.join(platform_path, "optics_si_settings.json")

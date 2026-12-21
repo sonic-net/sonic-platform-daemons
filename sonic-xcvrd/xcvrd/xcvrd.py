@@ -967,7 +967,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
     # Wait for port config is done
     def wait_for_port_config_done(self, namespace):
         # Connect to APPL_DB and subscribe to PORT table notifications
-        appl_db = daemon_base.db_connect("APPL_DB", namespace=namespace)
+        appl_db = daemon_base.db_connect("APPL_DB", namespace=namespace, use_tcp=False, authenticate=True)
 
         sel = swsscommon.Select()
         port_tbl = swsscommon.SubscriberStateTable(appl_db, swsscommon.APP_PORT_TABLE_NAME)
@@ -1061,7 +1061,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         # Load platform specific sfputil class
         if platform_chassis is None:
             try:
-                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
             except Exception as e:
                 self.log_error("Failed to load sfputil: {}".format(str(e)), True)
                 sys.exit(SFPUTIL_LOAD_ERROR)

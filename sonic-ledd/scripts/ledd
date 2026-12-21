@@ -135,7 +135,7 @@ class PortStateObserver:
             self.subscribeDbTable("APPL_DB", swsscommon.APP_PORT_TABLE_NAME, namespace)
 
     def connectDB(self, dbname, namespace):
-        db = daemon_base.db_connect(dbname, namespace=namespace)
+        db = daemon_base.db_connect(dbname, namespace=namespace, use_tcp=False)
         return db
 
     def getDatabaseTable(self, dbname, tblname, namespace):
@@ -179,7 +179,7 @@ class DaemonLedd(daemon_base.DaemonBase):
 
         # Load platform-specific LedControl module
         try:
-            self.led_control = self.load_platform_util(LED_MODULE_NAME, LED_CLASS_NAME)
+            self.led_control = self.load_platform_util(LED_MODULE_NAME, LED_CLASS_NAME, use_tcp=False)
         except Exception as e:
             self.log_error("Failed to load ledutil: %s" % (str(e)), True)
             sys.exit(LEDUTIL_LOAD_ERROR)

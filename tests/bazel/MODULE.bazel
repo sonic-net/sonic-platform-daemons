@@ -10,13 +10,13 @@ bazel_dep(name = "sonic-platform-common", version = "1.0.1-74d0685cf303b1a08099b
 
 bazel_dep(name = "sonic-buildimage", version = "0.0.0", repo_name = "sonic_buildimage")
 # Exercise the installed image wheels without resolving the installer's P4,
-# kernel and container dependencies. Both helpers and wheel rules come from
-# the same immutable archive as the original daemon test application.
+# kernel and container dependencies. Pin the source revision that published
+# the official master VS wheel with both HWSKU helper changes.
 archive_override(
     module_name = "sonic-buildimage",
-    urls = ["https://github.com/securely1g/sonic-buildimage/archive/c743d7521e80fc1733e5cc0ffc24889b08f78444.tar.gz"],
-    integrity = "sha256-oOKTQ3eYGtQ147/NWxok3CX5NzeUkGp2KsIbQJbVhFs=",
-    strip_prefix = "sonic-buildimage-c743d7521e80fc1733e5cc0ffc24889b08f78444",
+    urls = ["https://github.com/sonic-net/sonic-buildimage/archive/e57ef82b51250b40d691758a9b1ff44d2591b347.tar.gz"],
+    integrity = "sha256-pl/92np/eyGj9XTEeXLXCsEthjQoWvXGE6oVvc9CYZ8=",
+    strip_prefix = "sonic-buildimage-e57ef82b51250b40d691758a9b1ff44d2591b347",
     files = {
         "MODULE.bazel": "//:buildimage.MODULE.bazel",
         "tools/bazel/tests/BUILD.bazel": "//:wheel_helpers.BUILD.bazel",
@@ -27,7 +27,7 @@ bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "patchelf", version = "0.18.0.bcr.1")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
+bazel_dep(name = "sonic-build-infra", version = "0.0.46-be56281eb6c0a868f663ca0167e12c95d014e108", repo_name = "sonic_build_infra")
 bazel_dep(name = "sonic-swss-common", version = "0.0.8-2a4ddd070edb719f2e969a880a5cfff711e64e72", repo_name = "sonic_swss_common")
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
@@ -53,7 +53,7 @@ rust = use_extension("@rules_rs//rs:rules_rust_reexported_extensions.bzl", "rust
 rust.toolchain(versions = [])
 
 # All test application owners use the selected producer's reviewed APT graph.
-bazel_dep(name = "rules_distroless", version = "0.9.4.sonic.26")
+bazel_dep(name = "rules_distroless", version = "0.9.4.sonic.27")
 apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
 apt.import_lock(
     lock = "@sonic_build_infra//apt:apt.lock.json",
