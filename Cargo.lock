@@ -213,6 +213,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bit-set"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0700ddab506f33b20a03b13996eccd309a48e5ff77d0d95926aa0210fb4e95f1"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "349f9b6a179ed607305526ca489b34ad0a41aed5f7980fa90eb03160b69598fb"
+
+[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -405,6 +420,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "531e46835a22af56d1e3b66f04844bed63158bc094a628bec1d321d9b4c44bf2"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,6 +453,12 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
@@ -1103,12 +1135,12 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "platform-api"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
 
 [[package]]
 name = "platform-provider"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
 dependencies = [
  "platform-api",
  "platform-pyo3",
@@ -1117,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "platform-pyo3"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=a93f09a4b6217dc1b8449b33c32d531ea82962ad#a93f09a4b6217dc1b8449b33c32d531ea82962ad"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
 dependencies = [
  "libc",
  "platform-api",
@@ -1536,6 +1568,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",
@@ -1689,6 +1723,22 @@ dependencies = [
  "syslog",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "sonic-xcvrd-rs"
+version = "1.0.0"
+dependencies = [
+ "fancy-regex",
+ "libc",
+ "log",
+ "platform-api",
+ "platform-provider",
+ "pmon-common",
+ "pyo3",
+ "serde_json",
+ "swss-common",
+ "tempfile",
 ]
 
 [[package]]
