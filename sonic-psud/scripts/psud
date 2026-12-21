@@ -611,29 +611,65 @@ class DaemonPsud(daemon_base.DaemonBase):
             sys.exit(PSU_DB_CONNECT_ERROR)
 
         # Post psu/pdb number info to STATE_DB (once at boot/reload)
-        self.num_psus = _wrapper_get_num_psus(self)
         num_psus_chassis = 0
         num_pdbs_chassis = 0
+        psu_count_ready = False
+        pdb_count_ready = False
         self.all_power_entity_names = []
+        inventory_complete = platform_chassis is not None
         if platform_chassis is not None:
             try:
                 num_psus_chassis = platform_chassis.get_num_psus()
-                self.all_power_entity_names.extend([p.get_name() for p in platform_chassis.get_all_psus()])
+                psu_count_ready = True
+                psu_names = [p.get_name() for p in platform_chassis.get_all_psus()]
+                self.all_power_entity_names.extend(psu_names)
+                if len(psu_names) != num_psus_chassis:
+                    inventory_complete = False
             except NotImplementedError:
-                pass
+                psu_count_ready = True
+                inventory_complete = False
+            except Exception as e:
+                inventory_complete = False
+                self.log_warning("Failed to enumerate PSU inventory: {}".format(e))
             try:
                 num_pdbs_chassis = platform_chassis.get_num_pdbs()
-                self.all_power_entity_names.extend([p.get_name() for p in platform_chassis.get_all_pdbs()])
+                pdb_count_ready = True
+                pdb_names = [p.get_name() for p in platform_chassis.get_all_pdbs()]
+                self.all_power_entity_names.extend(pdb_names)
+                if len(pdb_names) != num_pdbs_chassis:
+                    inventory_complete = False
             except NotImplementedError:
-                pass
-        fvs = swsscommon.FieldValuePairs([
-            (CHASSIS_INFO_PSU_NUM_FIELD, str(num_psus_chassis)),
-            (CHASSIS_INFO_PDB_NUM_FIELD, str(num_pdbs_chassis)),
-        ])
-        try:
-            self.chassis_tbl.set(CHASSIS_INFO_KEY, fvs)
-        except RuntimeError as e:
-            self.log_error("Failed to set PSU/PDB number to DB: {}".format(e))
+                pdb_count_ready = True
+                inventory_complete = False
+            except Exception as e:
+                inventory_complete = False
+                self.log_warning("Failed to enumerate PDB inventory: {}".format(e))
+            self.num_psus = num_psus_chassis + num_pdbs_chassis
+        else:
+            self.num_psus = _wrapper_get_num_psus(self)
+            psu_count_ready = pdb_count_ready = True
+        if psu_count_ready and pdb_count_ready:
+            fvs = swsscommon.FieldValuePairs([
+                (CHASSIS_INFO_PSU_NUM_FIELD, str(num_psus_chassis)),
+                (CHASSIS_INFO_PDB_NUM_FIELD, str(num_pdbs_chassis)),
+            ])
+            try:
+                self.chassis_tbl.set(CHASSIS_INFO_KEY, fvs)
+            except RuntimeError as e:
+                self.log_error("Failed to set PSU/PDB number to DB: {}".format(e))
+
+        if (inventory_complete and self.all_power_entity_names
+                and all(isinstance(name, str) and name.strip() and name != NOT_AVAILABLE
+                        for name in self.all_power_entity_names)
+                and len(set(self.all_power_entity_names)) == self.num_psus):
+            try:
+                for name in self.psu_tbl.getKeys():
+                    if name not in self.all_power_entity_names:
+                        self.psu_tbl._del(name)
+            except RuntimeError as e:
+                self.log_error("Failed to remove stale PSU data from DB: {}".format(e))
+        else:
+            self.log_warning("Skipping stale PSU cleanup: power inventory is incomplete or invalid")
 
     def __del__(self):
         # Delete all the information from DB and then exit. Do not use log_error here:
