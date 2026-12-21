@@ -3368,3 +3368,87 @@ class TestThermalMonitorSwitchHostCritical(object):
             if prev is not None:
                 os.environ['THERMALCTLD_UNIT_TESTING'] = prev
             logging.getLogger(logger_name).handlers.clear()
+
+
+class TestBmcFwInventoryPublisher(object):
+    """Switch-Host NOS and BIOS versions published to BMC_FW_INVENTORY in the BMC's STATE_DB."""
+
+    @staticmethod
+    def _make_publisher(tmp_path, bmc_addr='10.0.0.1', is_switch_host=True, bios='1.2.3\n'):
+        bios_file = tmp_path / 'bios_version'
+        if bios is not None:
+            bios_file.write_text(bios)
+        with mock.patch.object(thermalctld.device_info, 'is_switch_host', return_value=is_switch_host), \
+             mock.patch.object(thermalctld.device_info, 'get_bmc_address', return_value=bmc_addr), \
+             mock.patch.object(thermalctld.device_info, 'get_sonic_version_info',
+                               return_value={'build_version': 'SONiC.master.1-abcdef'}), \
+             mock.patch.object(thermalctld.BmcFwInventoryPublisher, 'BIOS_VERSION_PATH', str(bios_file)):
+            return thermalctld.BmcFwInventoryPublisher()
+
+    @staticmethod
+    def _rows(table):
+        return {c.args[0]: c.args[1].fv_dict for c in table.set.call_args_list}
+
+    @mock.patch.object(thermalctld.daemon_base, 'db_connect_remote')
+    def test_nothing_is_published_off_a_switch_host(self, mock_remote, tmp_path):
+        for kwargs in ({'is_switch_host': False}, {'bmc_addr': None}):
+            publisher = self._make_publisher(tmp_path, **kwargs)
+            publisher.update()
+            assert publisher.versions == {}
+        mock_remote.assert_not_called()
+
+    @mock.patch.object(thermalctld.swsscommon, 'Table')
+    @mock.patch.object(thermalctld.daemon_base, 'db_connect_remote')
+    def test_missing_rows_are_published(self, mock_remote, mock_table_cls, tmp_path):
+        table = mock_table_cls.return_value
+        table.get.return_value = (False, ())
+        self._make_publisher(tmp_path).update()
+        mock_remote.assert_called_once_with(thermalctld.STATE_DB_ID, '10.0.0.1')
+        mock_table_cls.assert_called_once_with(mock_remote.return_value, 'BMC_FW_INVENTORY')
+        assert self._rows(table) == {
+            'SONIC_OS': {'version': 'SONiC.master.1-abcdef'},
+            'BIOS': {'version': '1.2.3'},
+        }
+
+    @mock.patch.object(thermalctld.swsscommon, 'Table')
+    @mock.patch.object(thermalctld.daemon_base, 'db_connect_remote')
+    def test_rows_already_on_the_bmc_are_not_written_again(self, mock_remote, mock_table_cls, tmp_path):
+        table = mock_table_cls.return_value
+        table.get.side_effect = lambda key: (True, (('version', {'SONIC_OS': 'SONiC.master.1-abcdef',
+                                                                 'BIOS': 'old'}[key]),))
+        self._make_publisher(tmp_path).update()
+        assert self._rows(table) == {'BIOS': {'version': '1.2.3'}}
+
+    @mock.patch.object(thermalctld.swsscommon, 'Table')
+    @mock.patch.object(thermalctld.daemon_base, 'db_connect_remote')
+    def test_an_unknown_version_is_not_published(self, mock_remote, mock_table_cls, tmp_path):
+        table = mock_table_cls.return_value
+        table.get.return_value = (False, ())
+        self._make_publisher(tmp_path, bios=None).update()
+        assert self._rows(table) == {'SONIC_OS': {'version': 'SONiC.master.1-abcdef'}}
+
+    @mock.patch.object(thermalctld.swsscommon, 'Table')
+    @mock.patch.object(thermalctld.daemon_base, 'db_connect_remote')
+    def test_an_unreachable_bmc_is_retried_on_the_next_round(self, mock_remote, mock_table_cls, tmp_path):
+        table = mock_table_cls.return_value
+        table.get.side_effect = Exception('link down')
+        publisher = self._make_publisher(tmp_path)
+        publisher.log_warning = mock.MagicMock()
+        publisher.update()
+        publisher.update()
+        assert publisher.table is None
+        # The failure is logged once while the BMC stays unreachable.
+        assert publisher.log_warning.call_count == 1
+        table.get.side_effect = None
+        table.get.return_value = (False, ())
+        publisher.update()
+        assert mock_remote.call_count == 3
+        assert set(self._rows(table)) == {'SONIC_OS', 'BIOS'}
+
+    def test_thermal_monitor_runs_the_publisher(self):
+        with mock.patch.object(thermalctld, 'FanUpdater'), \
+             mock.patch.object(thermalctld, 'TemperatureUpdater'), \
+             mock.patch.object(thermalctld, 'BmcFwInventoryPublisher') as mock_publisher_cls, \
+             mock.patch.object(thermalctld.device_info, 'is_switch_bmc', return_value=False):
+            thermalctld.ThermalMonitor(MockChassis(), 5, 60, 30).main()
+        mock_publisher_cls.return_value.update.assert_called_once()
