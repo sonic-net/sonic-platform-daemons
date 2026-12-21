@@ -6001,6 +6001,15 @@ class TestChassisModuleInfo:
         assert info[bmcctld.CHASSIS_MODULE_INFO_ADMIN_STATUS_FIELD] == bmcctld.ADMIN_UP
         assert info[bmcctld.CHASSIS_MODULE_INFO_OPERSTATUS_FIELD] == bmcctld.SWITCH_HOST_OFFLINE
 
+    @pytest.mark.parametrize("admin_status", [bmcctld.ADMIN_UP, bmcctld.ADMIN_DOWN])
+    @pytest.mark.parametrize("oper_status", [MockModule.MODULE_STATUS_ONLINE, MockModule.MODULE_STATUS_OFFLINE])
+    def test_switch_host_may_always_be_shut_down_and_started_up(self, chassis, controller, admin_status, oper_status):
+        """config chassis modules shutdown and startup refuse a module without shutdown_allowed True."""
+        chassis.switch_host.set_oper_status(oper_status)
+        controller.initialize_chassis_module(admin_status)
+        info = dict(controller.chassis_module_info_table.get(bmcctld.SWITCH_HOST_MODULE_KEY)[1])
+        assert info[bmcctld.CHASSIS_MODULE_INFO_SHUTDOWN_ALLOWED_FIELD].lower() == "true"
+
     def test_initialize_chassis_module_oper_status_online(self, chassis, controller):
         """oper_status reflects live module state at initialization time."""
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
