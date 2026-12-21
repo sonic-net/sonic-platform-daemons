@@ -352,6 +352,7 @@ CHASSIS_MODULE_INFO_DESC_FIELD = "desc"
 CHASSIS_MODULE_INFO_SERIAL_FIELD = "serial"
 CHASSIS_MODULE_INFO_OPERSTATUS_FIELD = "oper_status"
 CHASSIS_MODULE_INFO_ADMIN_STATUS_FIELD = "admin_status"
+CHASSIS_MODULE_INFO_SHUTDOWN_ALLOWED_FIELD = "shutdown_allowed"
 
 # BMC JSON config file locations (in precedence order)
 BMC_JSON_PATHS = [
@@ -989,6 +990,8 @@ class SwitchHostController(EventLogger):
             (CHASSIS_MODULE_INFO_SERIAL_FIELD, serial),
             (CHASSIS_MODULE_INFO_OPERSTATUS_FIELD, oper_status),
             (CHASSIS_MODULE_INFO_ADMIN_STATUS_FIELD, admin_status),
+            # Powering the Switch-Host on and off is what bmcctld is for.
+            (CHASSIS_MODULE_INFO_SHUTDOWN_ALLOWED_FIELD, "True"),
         ])
         self.chassis_module_info_table.set(SWITCH_HOST_MODULE_KEY, fvs)
         self.log_info(
