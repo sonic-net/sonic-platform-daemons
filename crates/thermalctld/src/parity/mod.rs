@@ -357,7 +357,7 @@ class Platform:
             .unwrap();
         let state = module.unbind();
         py.detach(|| {
-            let mut main_handle =
+            let main_handle =
                 platform_provider::open("policy-regression", PlatformImpl::Pyo3).unwrap();
             let (shutdown, receiver) = watch::channel(false);
             let stopped = Arc::new(crate::TmStopped::default());
@@ -369,18 +369,18 @@ class Platform:
                     shutdown: watch::Sender<bool>,
                 }
                 impl<P: PlatformApi> PlatformApi for OnePolicy<P> {
-                    fn tm_initialize(&mut self) -> Result<(), PlatformError> {
+                    fn tm_initialize(&self) -> Result<(), PlatformError> {
                         self.inner.tm_initialize()
                     }
-                    fn tm_get_interval(&mut self) -> Result<Option<f64>, PlatformError> {
+                    fn tm_get_interval(&self) -> Result<Option<f64>, PlatformError> {
                         self.inner.tm_get_interval()
                     }
-                    fn tm_run_policy(&mut self) -> Result<(), PlatformError> {
+                    fn tm_run_policy(&self) -> Result<(), PlatformError> {
                         let result = self.inner.tm_run_policy();
                         self.shutdown.send_replace(true);
                         result
                     }
-                    fn tm_deinitialize(&mut self) -> Result<(), PlatformError> {
+                    fn tm_deinitialize(&self) -> Result<(), PlatformError> {
                         self.inner.tm_deinitialize()
                     }
                 }
