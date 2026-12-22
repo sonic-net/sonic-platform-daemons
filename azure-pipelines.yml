@@ -8,6 +8,7 @@ trigger:
     include:
       - '*'
     exclude:
+      - gh-readonly-queue/master/*
       - renovate/*
 
 variables:

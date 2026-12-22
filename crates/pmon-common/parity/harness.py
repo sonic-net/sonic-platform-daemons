@@ -315,8 +315,9 @@ def install():
     device_info.is_switch_host = lambda: False
     device_info.is_switch_bmc = lambda: False
     device_info.is_smartswitch = lambda: FLAGS['is_smartswitch']
+    device_info.get_path_to_platform_dir = lambda *, use_tcp=True: '/usr/share/sonic/platform'
     device_info.get_paths_to_platform_and_hwsku_dirs = \
-        lambda: ('/usr/share/sonic/platform', '/usr/share/sonic/hwsku')
+        lambda *, use_tcp=True: ('/usr/share/sonic/platform', '/usr/share/sonic/hwsku')
     for cls in (logger.Logger, syslogger.SysLogger, daemon_base.DaemonBase):
         for level in ('error', 'warning', 'notice'):
             setattr(cls, 'log_' + level, _record(level.upper()))

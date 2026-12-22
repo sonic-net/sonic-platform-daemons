@@ -31,7 +31,7 @@ try:
     from .dom.dom_mgr import DomThermalInfoUpdateTask, DomInfoUpdateTask
     from .cmis.cmis_manager_task import CmisManagerTask
     from .cpo.cpo_manager_task import CpoManagerTask
-    from .cpo.cpo_dom_mgr import CpoDomInfoUpdateTask
+    from .cpo.cpo_dom_mgr import CpoDomInfoUpdateTask, CpoDomThermalInfoUpdateTask
     from .cpo.xcvr_table_helper import CpoXcvrTableHelper
     from .xcvrd_utilities.xcvr_table_helper import *
     from .xcvrd_utilities import port_event_helper
@@ -108,7 +108,10 @@ helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER, enable_runtime_config=Tru
 def _wrapper_get_transceiver_info(physical_port):
     if platform_chassis is not None:
         try:
-            return platform_chassis.get_sfp(physical_port).get_transceiver_info()
+            device = common.get_port_device(physical_port)
+            if device is None:
+                return None
+            return device.get_transceiver_info()
         except NotImplementedError:
             pass
         except Exception as e:
@@ -135,7 +138,7 @@ def _wrapper_soak_sfp_insert_event(sfp_insert_events, port_dict):
 def _wrapper_get_sfp_type(physical_port):
     if platform_chassis:
         try:
-            sfp = platform_chassis.get_sfp(physical_port)
+            sfp = common.get_port_device(physical_port)
         except (NotImplementedError, AttributeError):
             return None
         try:
@@ -1002,7 +1005,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
     # Wait for port config is done
     def wait_for_port_config_done(self, namespace):
         # Connect to APPL_DB and subscribe to PORT table notifications
-        appl_db = daemon_base.db_connect("APPL_DB", namespace=namespace)
+        appl_db = daemon_base.db_connect("APPL_DB", namespace=namespace, use_tcp=False, authenticate=True)
 
         sel = swsscommon.Select()
         port_tbl = swsscommon.SubscriberStateTable(appl_db, swsscommon.APP_PORT_TABLE_NAME)
@@ -1072,7 +1075,7 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         # Load platform specific sfputil class
         if platform_chassis is None:
             try:
-                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME)
+                platform_sfputil = self.load_platform_util(PLATFORM_SPECIFIC_MODULE_NAME, PLATFORM_SPECIFIC_CLASS_NAME, use_tcp=False)
             except Exception as e:
                 self.log_error("Failed to load sfputil: {}".format(str(e)), True)
                 sys.exit(SFPUTIL_LOAD_ERROR)
@@ -1211,6 +1214,14 @@ class DaemonXcvrd(daemon_base.DaemonBase):
             dom_thermal_info_update.start()
             self.threads.append(dom_thermal_info_update)
 
+        # Start the CPO dom thermal sensor info update thread
+        cpo_dom_thermal_info_update = None
+        if self.cpo_obj_dict and self.dom_temperature_poll_interval is not None:
+            cpo_dom_thermal_info_update = CpoDomThermalInfoUpdateTask(self.namespaces, port_mapping_data, self.cpo_obj_dict, self.stop_event,
+                                                                      self.dom_temperature_poll_interval)
+            cpo_dom_thermal_info_update.start()
+            self.threads.append(cpo_dom_thermal_info_update)
+
         # Start the sfp state info update thread
         sfp_state_update = None
         if self.sfp_obj_dict:
@@ -1280,6 +1291,11 @@ class DaemonXcvrd(daemon_base.DaemonBase):
         if dom_thermal_info_update is not None:
             if dom_thermal_info_update.is_alive():
                 dom_thermal_info_update.join()
+
+        # Stop the CPO dom thermal sensor info update thread
+        if cpo_dom_thermal_info_update is not None:
+            if cpo_dom_thermal_info_update.is_alive():
+                cpo_dom_thermal_info_update.join()
 
         # Stop the sfp state info update thread
         if sfp_state_update is not None:

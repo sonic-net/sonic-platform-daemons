@@ -379,7 +379,7 @@ def _wrapper_get_presence(physical_port):
 
 def is_fast_reboot_enabled(namespace=''):
     """Check if fast reboot is enabled"""
-    state_db = daemon_base.db_connect("STATE_DB", namespace=namespace)
+    state_db = daemon_base.db_connect("STATE_DB", namespace=namespace, use_tcp=False)
     fastboot_enabled = state_db.hget("FAST_RESTART_ENABLE_TABLE|system", "enable")
     if isinstance(fastboot_enabled, str):
         return fastboot_enabled.strip().lower() == "true"
@@ -394,7 +394,7 @@ def is_syncd_warm_restore_complete(namespace=''):
         namespace: The namespace (asic) to check. Empty string for single-ASIC or default namespace.
                    For multi-ASIC systems, pass the specific namespace (e.g., 'asic0', 'asic1').
     """
-    state_db = daemon_base.db_connect("STATE_DB", namespace=namespace)
+    state_db = daemon_base.db_connect("STATE_DB", namespace=namespace, use_tcp=False)
     restore_count = state_db.hget("WARM_RESTART_TABLE|syncd", "restore_count")
     system_enabled = state_db.hget("WARM_RESTART_ENABLE_TABLE|system", "enable")
     try:
@@ -536,7 +536,9 @@ def _wrapper_is_flat_memory(physical_port):
     """Check if transceiver is flat memory"""
     if platform_chassis is not None:
         try:
-            sfp = platform_chassis.get_sfp(physical_port)
+            sfp = get_port_device(physical_port)
+            if sfp is None:
+                return None
             api = sfp.get_xcvr_api()
             if not api:
                 return True
@@ -549,7 +551,10 @@ def _wrapper_get_transceiver_firmware_info(physical_port):
     """Get transceiver firmware info"""
     if platform_chassis is not None:
         try:
-            return platform_chassis.get_sfp(physical_port).get_transceiver_info_firmware_versions()
+            device = get_port_device(physical_port)
+            if device is None:
+                return {}
+            return device.get_transceiver_info_firmware_versions()
         except NotImplementedError:
             pass
     return {}
@@ -558,7 +563,10 @@ def _wrapper_get_transceiver_pm(physical_port):
     """Get transceiver PM info"""
     if platform_chassis is not None:
         try:
-            return platform_chassis.get_sfp(physical_port).get_transceiver_pm()
+            device = get_port_device(physical_port)
+            if device is None:
+                return {}
+            return device.get_transceiver_pm()
         except NotImplementedError:
             pass
     return {}

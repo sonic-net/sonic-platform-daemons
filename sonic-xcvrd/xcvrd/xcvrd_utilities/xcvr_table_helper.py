@@ -87,7 +87,7 @@ class XcvrTableHelper:
         self._gearbox_line_lanes_dict = None
         for namespace in namespaces:
             asic_id = multi_asic.get_asic_index_from_namespace(namespace)
-            self.state_db[asic_id] = daemon_base.db_connect("STATE_DB", namespace)
+            self.state_db[asic_id] = daemon_base.db_connect("STATE_DB", namespace, use_tcp=False, authenticate=True)
             self.int_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_INFO_TABLE)
             self.dom_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_DOM_SENSOR_TABLE)
             self.dom_flag_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_DOM_FLAG_TABLE)
@@ -105,16 +105,14 @@ class XcvrTableHelper:
             self.pm_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_PM_TABLE)
             self.firmware_info_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_FIRMWARE_INFO_TABLE)
             self.state_port_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], swsscommon.STATE_PORT_TABLE_NAME)
-            self.appl_db[asic_id] = daemon_base.db_connect("APPL_DB", namespace)
-            self.app_port_tbl[asic_id] = swsscommon.ProducerStateTable(
-                self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME
-            )
+            self.appl_db[asic_id] = daemon_base.db_connect("APPL_DB", namespace, use_tcp=False, authenticate=True)
+            self.app_port_tbl[asic_id] = swsscommon.ProducerStateTable(self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME)
             # Read-side handle on APPL_DB PORT_TABLE (the ProducerStateTable above is write-only);
             # the SI guard reads si_settings_notification from here.
             self.app_port_read_tbl[asic_id] = swsscommon.Table(
                 self.appl_db[asic_id], swsscommon.APP_PORT_TABLE_NAME
             )
-            self.cfg_db[asic_id] = daemon_base.db_connect("CONFIG_DB", namespace)
+            self.cfg_db[asic_id] = daemon_base.db_connect("CONFIG_DB", namespace, use_tcp=False)
             self.cfg_port_tbl[asic_id] = swsscommon.Table(self.cfg_db[asic_id], swsscommon.CFG_PORT_TABLE_NAME)
             self.vdm_real_value_tbl[asic_id] = swsscommon.Table(self.state_db[asic_id], TRANSCEIVER_VDM_REAL_VALUE_TABLE)
             for t in VDM_THRESHOLD_TYPES:

@@ -517,7 +517,7 @@ def test_signal_handler():
     assert daemon_sensormond.stop_event.set.call_count == 0
     assert sensormond.exit_code == 1
 
-@mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(tests_path, '')))
+@mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value=tests_path))
 def test_daemon_run():
 
     import sonic_platform.platform
@@ -548,7 +548,7 @@ def sensor_mock_open(*args, **kwargs):
 def sensor_mock_isfile(path):
     return path == sensormond.PLATFORM_ENV_CONF_FILE
 
-@mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(tests_path, '')))
+@mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value=tests_path))
 @mock.patch("builtins.open", sensor_mock_open)
 @mock.patch('os.path.isfile', sensor_mock_isfile)
 def test_daemon_init_with_valid_platform_config():
@@ -567,7 +567,7 @@ def sensor_mock_open_invalid(*args, **kwargs):
     # unpatched version for every other path
     return builtin_open(*args, **kwargs)
 
-@mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(tests_path, '')))
+@mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value=tests_path))
 @mock.patch("builtins.open", sensor_mock_open_invalid)
 @mock.patch('os.path.isfile', sensor_mock_isfile)
 def test_daemon_init_with_invalid_platform_config():
@@ -583,7 +583,7 @@ def test_daemon_init_with_invalid_platform_config():
         assert daemon.UPDATE_ELAPSED_THRESHOLD == UPDATE_ELAPSED_THRESHOLD  # default value
         mock_log_error.assert_called_once()
 
-@mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(tests_path, '')))
+@mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value=tests_path))
 def test_daemon_run_with_updater_stop_signal():
     import sonic_platform.platform
     class MyPlatform():
