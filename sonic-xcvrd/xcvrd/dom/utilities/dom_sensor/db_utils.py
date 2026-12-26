@@ -18,6 +18,30 @@ class DOMDBUtils(DOMBeautifyMixin, DBUtils):
         self.dom_utils = DOMUtils(self.port_obj_dict, logger)
         self.logger = logger
 
+    # DOM temperature flags (same key names for CMIS and SFF-8636 modules)
+    # and their descriptions for syslog
+    TEMPERATURE_FLAG_DESCRIPTIONS = {
+        'tempHAlarm': 'temperature high alarm',
+        'tempLAlarm': 'temperature low alarm',
+        'tempHWarn': 'temperature high warning',
+        'tempLWarn': 'temperature low warning',
+    }
+
+    def on_flag_change(self, logical_port_name, flag_key, curr_flag_value,
+                       table_name_for_logging, initial=False):
+        """
+        Raises a syslog when a transceiver temperature alarm/warning flag is set or cleared.
+        A set flag is logged as a warning, a cleared flag as a notice.
+        """
+        description = self.TEMPERATURE_FLAG_DESCRIPTIONS.get(flag_key)
+        if description is None:
+            return
+
+        if self.is_flag_set(curr_flag_value):
+            self.logger.log_warning(f"{logical_port_name}: transceiver {description} set")
+        elif not initial:
+            self.logger.log_notice(f"{logical_port_name}: transceiver {description} cleared")
+
     def post_port_dom_temperature_info_to_db(self, logical_port_name, db_cache=None):
         asic_index = self.port_mapping.get_asic_id_for_logical_port(logical_port_name)
         if asic_index is None:

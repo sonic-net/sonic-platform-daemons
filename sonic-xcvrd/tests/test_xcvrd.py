@@ -1047,6 +1047,75 @@ class TestXcvrdScript(object):
                     assert field_value_pairs_to_dict(flag_change_count_table.set.call_args[0][1]) == {field_name: expected_change_count}
                     assert field_value_pairs_to_dict(flag_last_clear_time_table.set.call_args[0][1]) == {field_name: expected_clear_time}
 
+    @pytest.mark.parametrize("flag_key, db_value, curr_value, expected_warning, expected_notice", [
+        # Temperature flags: set -> warning, cleared -> notice
+        ('tempHAlarm', 'False', True, "Ethernet0: transceiver temperature high alarm set", None),
+        ('tempHAlarm', 'True', False, None, "Ethernet0: transceiver temperature high alarm cleared"),
+        ('tempLAlarm', 'False', True, "Ethernet0: transceiver temperature low alarm set", None),
+        ('tempHWarn', 'False', True, "Ethernet0: transceiver temperature high warning set", None),
+        ('tempLWarn', 'True', False, None, "Ethernet0: transceiver temperature low warning cleared"),
+        # No change -> no log
+        ('tempHAlarm', 'True', True, None, None),
+        ('tempHAlarm', 'False', False, None, None),
+        # N/A is ignored
+        ('tempHAlarm', 'False', 'N/A', None, None),
+        # Non-temperature flag -> no log
+        ('vccHAlarm', 'False', True, None, None),
+    ])
+    def test_dom_flags_temperature_syslog(self, flag_key, db_value, curr_value, expected_warning, expected_notice):
+        mock_logger = MagicMock()
+        flag_value_table = MagicMock()
+        flag_value_table.get.return_value = (True, {flag_key: db_value})
+        flag_change_count_table = MagicMock()
+        flag_change_count_table.get.return_value = (True, {flag_key: '1'})
+
+        dom_db_utils = DOMDBUtils(MagicMock(), PortMapping(), MagicMock(), threading.Event(), mock_logger)
+        dom_db_utils._update_flag_metadata_tables("Ethernet0", {flag_key: curr_value},
+                                                  "Thu Jan 09 21:50:24 2025", flag_value_table,
+                                                  flag_change_count_table, MagicMock(), MagicMock(),
+                                                  "DOM flags")
+
+        if expected_warning:
+            mock_logger.log_warning.assert_called_once_with(expected_warning)
+        else:
+            mock_logger.log_warning.assert_not_called()
+        if expected_notice:
+            mock_logger.log_notice.assert_called_once_with(expected_notice)
+        else:
+            mock_logger.log_notice.assert_not_called()
+
+    def test_dom_flags_temperature_syslog_on_first_read(self):
+        """Temperature flags that are already set on the first read are logged; cleared ones are not."""
+        mock_logger = MagicMock()
+        flag_value_table = MagicMock()
+        flag_value_table.get.return_value = (False, {})
+
+        dom_db_utils = DOMDBUtils(MagicMock(), PortMapping(), MagicMock(), threading.Event(), mock_logger)
+        dom_db_utils._update_flag_metadata_tables("Ethernet4",
+                                                  {'tempHWarn': True, 'tempLAlarm': False, 'vccHAlarm': True},
+                                                  "Thu Jan 09 21:50:24 2025", flag_value_table,
+                                                  MagicMock(), MagicMock(), MagicMock(), "DOM flags")
+
+        mock_logger.log_warning.assert_called_once_with("Ethernet4: transceiver temperature high warning set")
+        mock_logger.log_notice.assert_not_called()
+
+    def test_base_db_utils_flag_change_does_not_log(self):
+        """Only DOMDBUtils raises temperature syslogs; other flag tables are unaffected."""
+        mock_logger = MagicMock()
+        flag_value_table = MagicMock()
+        flag_value_table.get.return_value = (True, {'tempHAlarm': 'False'})
+        flag_change_count_table = MagicMock()
+        flag_change_count_table.get.return_value = (True, {'tempHAlarm': '0'})
+
+        db_utils = DBUtils(MagicMock(), PortMapping(), threading.Event(), mock_logger)
+        db_utils._update_flag_metadata_tables("Ethernet0", {'tempHAlarm': True},
+                                              "Thu Jan 09 21:50:24 2025", flag_value_table,
+                                              flag_change_count_table, MagicMock(), MagicMock(),
+                                              "test_table")
+
+        mock_logger.log_warning.assert_not_called()
+        mock_logger.log_notice.assert_not_called()
+
     def test_post_flag_values_from_dict_to_db(self):
         port_mapping = PortMapping()
         port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
