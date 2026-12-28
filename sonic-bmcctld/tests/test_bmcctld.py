@@ -14,6 +14,7 @@ import time
 import importlib.util
 import importlib.machinery
 import builtins
+import json
 from types import SimpleNamespace
 
 def load_source(module_name, module_path):
@@ -1199,7 +1200,6 @@ class TestGracefulShutdownHandler:
         assert addr == bmcctld.DEFAULT_SWITCH_HOST_ADDR
 
     def test_get_switch_host_addr_from_bmc_json(self, graceful_shutdown, tmp_path):
-        import json
         bmc_json = tmp_path / "bmc.json"
         bmc_json.write_text(json.dumps({"bmc_if_addr": "10.0.0.1"}))
         with patch.object(bmcctld, 'BMC_JSON_PATHS', [str(bmc_json)]):
@@ -1212,7 +1212,6 @@ class TestGracefulShutdownHandler:
         assert port == 8080
 
     def test_get_switch_host_gnoi_port_from_bmc_json(self, graceful_shutdown, tmp_path):
-        import json
         bmc_json = tmp_path / "bmc.json"
         bmc_json.write_text(json.dumps({"switch_host_gnmi_port": 8443}))
         with patch.object(bmcctld, 'BMC_JSON_PATHS', [str(bmc_json)]):
@@ -1237,7 +1236,6 @@ class TestGracefulShutdownHandler:
     def test_bmc_link_settings_keep_independent_precedence(
             self, graceful_shutdown, tmp_path, first_data, expected_addr,
             expected_port):
-        import json
         first = tmp_path / "first.json"
         second = tmp_path / "second.json"
         broken = tmp_path / "broken.json"
@@ -1377,8 +1375,7 @@ class TestGnoiRequester:
             "169.254.100.2", 8080,
             {"ca_crt": str(cert_dir / "ca.cer"),
              "client_crt": str(cert_dir / "client.cer"),
-             "client_key": str(cert_dir / "client.key")},
-            bmcctld.GNOI_SERVER_NAME)
+             "client_key": str(cert_dir / "client.key")})
         return requester, grpc_api, proto_api, client_factory, client, cert_dir
 
     @pytest.mark.parametrize("error", [RuntimeError("client closed"), ValueError("channel state")])
@@ -1396,8 +1393,7 @@ class TestGnoiRequester:
 
     def test_close_normalizes_any_channel_failure(self):
         requester = bmcctld.GnoiRequester(
-            "169.254.100.2", 8080, dict(bmcctld.DEFAULT_GNOI_CERT_PATHS),
-            bmcctld.GNOI_SERVER_NAME)
+            "169.254.100.2", 8080, dict(bmcctld.DEFAULT_GNOI_CERT_PATHS))
         client = MagicMock()
         client.__exit__.side_effect = RuntimeError("channel teardown failed")
         requester._client = client
@@ -1406,6 +1402,20 @@ class TestGnoiRequester:
         assert requester._client is None
         requester.close()
         client.__exit__.assert_called_once()
+
+    @pytest.mark.parametrize("target", ["switch.example.org", "dns:///localhost", 42])
+    def test_invalid_link_address_does_not_open_channel(self, target, monkeypatch, tmp_path):
+        requester, _, _, client_factory, _, _ = self._make_requester(monkeypatch, tmp_path)
+        requester.target_addr = target
+        with pytest.raises(bmcctld.GnoiRpcError, match="Invalid switch-host address"):
+            requester.open()
+        client_factory.assert_not_called()
+
+    def test_ipv6_address_is_bracketed(self, monkeypatch, tmp_path):
+        requester, _, _, client_factory, _, _ = self._make_requester(monkeypatch, tmp_path)
+        requester.target_addr = "2001:db8::2"
+        requester.open()
+        client_factory.assert_called_once_with("[2001:db8::2]:8080", credentials="credentials")
 
     def test_requester_uses_exact_mtls_and_rpc_shapes(self, monkeypatch, tmp_path):
         requester, grpc_api, proto_api, client_factory, client, _ = \
@@ -1416,7 +1426,6 @@ class TestGnoiRequester:
             root_certificates=b"ca", private_key=b"key", certificate_chain=b"cert")
         client_factory.assert_called_once_with(
             "169.254.100.2:8080",
-            options=(("grpc.ssl_target_name_override", "switch-host.bmc-link.sonic"),),
             credentials="credentials",
         )
         client.__enter__.assert_called_once_with()
@@ -1515,8 +1524,7 @@ class TestConfiguredCertificatePaths:
         timeout_table = Table("CONFIG_DB", bmcctld.CHASSIS_MODULE_TABLE)
         _set_table_entry(timeout_table, bmcctld.SWITCH_HOST_MODULE_KEY,
                          {bmcctld.FIELD_GRACEFUL_SHUTDOWN_TIMEOUT: "10"})
-        graceful_shutdown._get_switch_host_addr = MagicMock(return_value="169.254.100.2")
-        graceful_shutdown._get_switch_host_gnoi_port = MagicMock(return_value=8080)
+        monkeypatch.setattr(bmcctld, "BMC_JSON_PATHS", [])
         chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_ONLINE)
         graceful_shutdown.controller.power_off = MagicMock(
             return_value=bmcctld.PowerCallResult.CONFIRMED)
@@ -1525,6 +1533,47 @@ class TestConfiguredCertificatePaths:
         client.system.RebootStatus.return_value = _report(
             "done [bmc-req:{}]".format(TEST_REQUEST_ID))
         return paths, table, grpc_api, client
+
+    @pytest.mark.parametrize("host_ip,bmc_ip", [
+        ("169.254.0.2", "169.254.0.1"),
+        ("192.0.2.18", "192.0.2.17"),
+    ])
+    def test_server_identity_on_bmc_link(
+            self, host_ip, bmc_ip, monkeypatch, tmp_path, graceful_shutdown, chassis):
+        _, _, _, client = self._setup(monkeypatch, tmp_path, graceful_shutdown, chassis)
+        link = tmp_path / "bmc.json"
+        link.write_text(json.dumps({"bmc_if_addr": host_ip, "bmc_addr": bmc_ip,
+                                    "switch_host_gnmi_port": 8443}))
+        monkeypatch.setattr(bmcctld, "BMC_JSON_PATHS", [str(link)])
+
+        outcome = graceful_shutdown.execute(
+            _make_operation(bmcctld.ACTION_GRACEFUL_SHUTDOWN), bmcctld.GnoiRequester)
+
+        assert outcome == (bmcctld.OP_RESULT_SUCCESS_GRACEFUL, "-", True)
+        bmcctld.GnoiClient.assert_called_once_with(
+            "{}:8443".format(host_ip), credentials="credentials")
+        client.system.Reboot.assert_called_once()
+        client.system.RebootStatus.assert_called_once()
+
+    @pytest.mark.parametrize("missing_cert,expected_reason", [
+        (True, bmcctld.OP_REASON_NOT_QUALIFIED),
+        (False, bmcctld.OP_REASON_RPC_FAILURE),
+    ])
+    def test_invalid_link_address_reason(
+            self, missing_cert, expected_reason, monkeypatch, tmp_path, graceful_shutdown, chassis):
+        paths, table, _, _ = self._setup(monkeypatch, tmp_path, graceful_shutdown, chassis)
+        if missing_cert:
+            _set_table_entry(table, "certs", dict(paths, client_crt=str(tmp_path / "missing.pem")))
+        link = tmp_path / "bmc.json"
+        link.write_text(json.dumps({"bmc_if_addr": "169.254.0.2/30"}))
+        monkeypatch.setattr(bmcctld, "BMC_JSON_PATHS", [str(link)])
+
+        outcome = graceful_shutdown.execute(
+            _make_operation(bmcctld.ACTION_GRACEFUL_SHUTDOWN), bmcctld.GnoiRequester)
+
+        assert outcome == (bmcctld.OP_RESULT_SUCCESS_FORCED, expected_reason, True)
+        bmcctld.GnoiClient.assert_not_called()
+        graceful_shutdown.controller.power_off.assert_called_once_with(graceful_shutdown.stop_event)
 
     def test_configured_files_reach_tls_through_operation(
             self, monkeypatch, tmp_path, graceful_shutdown, chassis):
