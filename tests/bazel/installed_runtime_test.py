@@ -174,7 +174,7 @@ for name in sys.argv[4:]:
             assert callable(function)
             assert pathlib.Path(sys.modules[function.__module__].__file__).resolve().is_relative_to(site)
 for script in scripts.iterdir():
-    if script.name in ['ledd','pcied','psud','syseepromd','thermalctld','sensormond','chassisd','chassis_db_init','stormond','bmcctld']:
+    if script.name in ['ledd','pcied','psud','syseepromd','thermalctld','sensormond','chassisd','chassis_db_init','stormond','bmcctld','provisiond']:
         daemon = runpy.run_path(str(script), run_name='installed_'+script.name)
         if script.name == 'chassisd':
             from types import SimpleNamespace

@@ -7,6 +7,7 @@ DAEMONS = [
     "sonic-chassisd",
     "sonic-ledd",
     "sonic-pcied",
+    "sonic-provisiond",
     "sonic-psud",
     "sonic-sensormond",
     "sonic-stormond",

@@ -1,0 +1,11 @@
+class ModuleBase():
+    MODULE_INVALID_SLOT = -1
+
+    MODULE_STATUS_EMPTY = "Empty"
+    MODULE_STATUS_OFFLINE = "Offline"
+    MODULE_STATUS_PRESENT = "Present"
+    MODULE_STATUS_FAULT = "Fault"
+    MODULE_STATUS_ONLINE = "Online"
+    MODULE_STATUS_PROVISION_READY = "ProvisionReady"
+    MODULE_STATUS_PROVISION_PENDING = "ProvisionPending"
+    MODULE_STATUS_PROVISIONED = "Provisioned"
