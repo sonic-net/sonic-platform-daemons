@@ -40,7 +40,7 @@ enum Request {
 struct Control(mpsc::Sender<Request>);
 
 impl PlatformApi for Control {
-    fn notify_shutdown(&mut self) -> Result<(), PlatformError> {
+    fn notify_shutdown(&self) -> Result<(), PlatformError> {
         let _ = self.0.send(Request::Stop);
         Ok(())
     }

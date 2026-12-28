@@ -325,16 +325,18 @@ mod tests {
     use std::future::Future;
     use tokio::signal::unix::SignalKind;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     /// A platform that counts the shutdowns it is told of, and can refuse.
     #[derive(Default)]
     struct Told {
-        notified: usize,
+        notified: AtomicUsize,
         refuse: bool,
     }
 
     impl PlatformApi for Told {
-        fn notify_shutdown(&mut self) -> Result<(), PlatformError> {
-            self.notified += 1;
+        fn notify_shutdown(&self) -> Result<(), PlatformError> {
+            self.notified.fetch_add(1, Ordering::SeqCst);
             if self.refuse {
                 return Err(PlatformError::Backend("vendor handler raised".into()));
             }
@@ -434,7 +436,7 @@ mod tests {
                 cycles.next(Duration::ZERO, &mut platform).await,
                 Tick::Cycle
             );
-            assert_eq!(platform.notified, 0);
+            assert_eq!(platform.notified.load(Ordering::SeqCst), 0);
             match cycles {
                 Cycles::Fixed { remaining, .. } | Cycles::Paced { remaining, .. } => {
                     assert_eq!(remaining, 1)
@@ -535,9 +537,13 @@ mod tests {
         };
         let mut p = Told::default();
         assert_eq!(c.next(Duration::ZERO, &mut p).await, Tick::Cycle);
-        assert_eq!(p.notified, 0, "a cycle is not a shutdown");
+        assert_eq!(
+            p.notified.load(Ordering::SeqCst),
+            0,
+            "a cycle is not a shutdown"
+        );
         assert_eq!(c.next(Duration::ZERO, &mut p).await, Tick::Exit(143));
-        assert_eq!(p.notified, 1);
+        assert_eq!(p.notified.load(Ordering::SeqCst), 1);
     }
 
     /// A vendor handler that failed does not stop the daemon stopping.

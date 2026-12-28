@@ -446,7 +446,7 @@ enum Shape {
 /// runs every chassis getter, and one this daemon has no use for -- a LED, a
 /// reboot cause -- raising would end it.
 fn shape(platform: &mut dyn PlatformApi) -> Result<Shape, i32> {
-    let mut read = |cols: ChassisInfoCols| {
+    let read = |cols: ChassisInfoCols| {
         platform.get_chassis_info(cols).map_err(|e| {
             log::error!("Failed to read chassis info: {e}");
             CHASSIS_LOAD_ERROR
@@ -1221,7 +1221,7 @@ fn spawn_admin_state_change(
         let thread = format!("Admin state change of {name}");
         pmon_common::thread::log_on_panic(&thread, || {
             match platform_provider::open(SYSLOG_IDENTIFIER, which) {
-                Ok(mut p) => {
+                Ok(p) => {
                     if let Err(e) = p.set_module_admin_state_gracefully(&key, up) {
                         log::error!("Failed to set admin state of {name}: {e}");
                     }
@@ -2119,15 +2119,12 @@ mod tests {
     async fn a_planned_midplane_loss_reads_transition_after_column_projection() {
         struct Projected {
             module: ModuleInfo,
-            reads: Vec<ModuleInfoCols>,
-            transitions: Vec<DeviceKey>,
+            reads: std::sync::Mutex<Vec<ModuleInfoCols>>,
+            transitions: std::sync::Mutex<Vec<DeviceKey>>,
         }
         impl PlatformApi for Projected {
-            fn get_modules(
-                &mut self,
-                cols: ModuleInfoCols,
-            ) -> Result<Vec<ModuleInfo>, PlatformError> {
-                self.reads.push(cols);
+            fn get_modules(&self, cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
+                self.reads.lock().unwrap().push(cols);
                 let mut module = self.module.clone();
                 if cols.bits() & ModuleInfoCols::STATE_TRANSITION.bits() == 0 {
                     module.state_transition = None;
@@ -2135,10 +2132,10 @@ mod tests {
                 Ok(vec![module])
             }
             fn get_module_state_transition(
-                &mut self,
+                &self,
                 key: &DeviceKey,
             ) -> Result<Option<bool>, PlatformError> {
-                self.transitions.push(key.clone());
+                self.transitions.lock().unwrap().push(key.clone());
                 assert_eq!(key, &self.module.key);
                 Ok(self.module.state_transition)
             }
@@ -2157,8 +2154,8 @@ mod tests {
         };
         let mut platform = Projected {
             module: module.clone(),
-            reads: Vec::new(),
-            transitions: Vec::new(),
+            reads: std::sync::Mutex::new(Vec::new()),
+            transitions: std::sync::Mutex::new(Vec::new()),
         };
         let (chassis, modules, midplane, dpu_state) = (
             MockTable::new(),
@@ -2201,26 +2198,23 @@ mod tests {
             dpu_state.field("DPU0", dpu_updater::MP_REASON).as_deref(),
             Some("Planned: 'shutdown'")
         );
-        assert_eq!(
-            platform.reads[0].bits() & ModuleInfoCols::STATE_TRANSITION.bits(),
-            0
-        );
-        assert!(platform
-            .reads
+        let reads = platform.reads.lock().unwrap();
+        assert_eq!(reads[0].bits() & ModuleInfoCols::STATE_TRANSITION.bits(), 0);
+        assert!(reads
             .iter()
             .all(|cols| cols.bits() & ModuleInfoCols::STATE_TRANSITION.bits() == 0));
-        assert_eq!(platform.transitions, vec![key_of("DPU0")]);
+        assert_eq!(*platform.transitions.lock().unwrap(), vec![key_of("DPU0")]);
     }
 
     #[tokio::test]
     async fn a_plane_event_triggers_a_pass_without_waiting_for_the_poll() {
-        struct Platform(usize);
+        struct Platform(std::sync::atomic::AtomicUsize);
         impl PlatformApi for Platform {
             fn get_chassis_info(
-                &mut self,
+                &self,
                 _: ChassisInfoCols,
             ) -> Result<platform_api::ChassisInfo, PlatformError> {
-                self.0 += 1;
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(platform_api::ChassisInfo {
                     dataplane_state: Some(true),
                     controlplane_state: Some(true),
@@ -2236,7 +2230,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             workers: Vec::new(),
         };
-        let mut platform = Platform(0);
+        let mut platform = Platform(std::sync::atomic::AtomicUsize::new(0));
         let table = MockTable::new();
         let code = run_dpu_loop_events(
             &mut platform,
@@ -2252,7 +2246,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, ERR_WATCHER_LOST);
-        assert_eq!(platform.0, 2);
+        assert_eq!(platform.0.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(
             table.field("DPU0", dpu_updater::DP_STATE).as_deref(),
             Some("up"),
@@ -2446,7 +2440,8 @@ mod tests {
             "a stopped watcher is a non-zero exit"
         );
         assert_eq!(
-            p.reads, 0,
+            p.reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
             "and it leaves before reading the platform again"
         );
     }
@@ -2491,18 +2486,19 @@ mod tests {
         fail: bool,
         /// What the ASIC read fails with, if it does.
         asics_fail: Option<PlatformError>,
-        reads: usize,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl PlatformApi for FakePlatform {
-        fn get_modules(&mut self, _cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
-            self.reads += 1;
+        fn get_modules(&self, _cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.fail {
                 return Err(PlatformError::Backend("midplane down".into()));
             }
             Ok(self.modules.clone())
         }
-        fn get_asics(&mut self) -> Result<Vec<AsicInfo>, PlatformError> {
+        fn get_asics(&self) -> Result<Vec<AsicInfo>, PlatformError> {
             match self.asics_fail.clone() {
                 Some(e) => Err(e),
                 None => Ok(self.asics.clone()),
@@ -2749,7 +2745,7 @@ mod tests {
     /// A platform that records the order it was called in.
     #[derive(Default)]
     struct RecordingPlatform {
-        calls: Vec<String>,
+        calls: std::sync::Mutex<Vec<String>>,
         /// `get_module_index` knows no module: the base class's answer.
         no_modules: bool,
         /// `get_module_index` raises for this module: a vendor's exception.
@@ -2758,58 +2754,73 @@ mod tests {
         refuse_lock: Option<Result<Option<bool>, PlatformError>>,
     }
 
+    impl RecordingPlatform {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
     impl PlatformApi for RecordingPlatform {
         /// `get_module_index`: every module is where its name's number says.
-        fn get_module_key(&mut self, name: &str) -> Result<Option<DeviceKey>, PlatformError> {
+        fn get_module_key(&self, name: &str) -> Result<Option<DeviceKey>, PlatformError> {
             if self.lookup_error == Some(name) {
                 return Err(PlatformError::Backend(format!("no index for {name}")));
             }
             Ok((!self.no_modules).then(|| key_of(name)))
         }
         fn set_module_state_transition(
-            &mut self,
+            &self,
             m: &DeviceKey,
             t: &str,
         ) -> Result<Option<bool>, PlatformError> {
             if let Some(refusal) = self.refuse_lock.clone() {
                 return refusal;
             }
-            self.calls.push(format!("lock({m},{t})"));
+            self.calls.lock().unwrap().push(format!("lock({m},{t})"));
             Ok(Some(true))
         }
         fn clear_module_state_transition(
-            &mut self,
+            &self,
             m: &DeviceKey,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("unlock({m})"));
+            self.calls.lock().unwrap().push(format!("unlock({m})"));
             Ok(Some(true))
         }
-        fn module_pre_shutdown(&mut self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("pre_shutdown({m})"));
+        fn module_pre_shutdown(&self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("pre_shutdown({m})"));
             Ok(Some(true))
         }
-        fn module_post_startup(&mut self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("post_startup({m})"));
+        fn module_post_startup(&self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("post_startup({m})"));
             Ok(Some(true))
         }
         fn set_module_admin_state(
-            &mut self,
+            &self,
             m: &DeviceKey,
             up: bool,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("admin({m},{up})"));
+            self.calls.lock().unwrap().push(format!("admin({m},{up})"));
             Ok(Some(true))
         }
         fn set_module_admin_state_gracefully(
-            &mut self,
+            &self,
             m: &DeviceKey,
             up: bool,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("graceful({m},{up})"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("graceful({m},{up})"));
             Ok(Some(true))
         }
-        fn clear_module_gnoi_halt(&mut self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("clear_halt({m})"));
+        fn clear_module_gnoi_halt(&self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
+            self.calls.lock().unwrap().push(format!("clear_halt({m})"));
             Ok(Some(true))
         }
     }
@@ -2824,7 +2835,7 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            p.calls,
+            p.calls(),
             vec![
                 "lock(modules[0],recovery)".to_string(),
                 "pre_shutdown(modules[0])".to_string(),
@@ -2870,7 +2881,7 @@ mod tests {
                 answer,
                 "{refusal:?}"
             );
-            assert!(p.calls.is_empty(), "{refusal:?}");
+            assert!(p.calls().is_empty(), "{refusal:?}");
         }
     }
 
@@ -2908,7 +2919,7 @@ mod tests {
             handed.into_inner(),
             vec!["graceful(modules[0],true)".to_string()]
         );
-        assert_eq!(p.calls, vec!["admin(modules[0],false)".to_string()]);
+        assert_eq!(p.calls(), vec!["admin(modules[0],false)".to_string()]);
     }
 
     /// The DPU half never touches the borrowed platform.  That is the whole
@@ -2939,7 +2950,7 @@ mod tests {
             ]
         );
         assert!(
-            p.calls.is_empty(),
+            p.calls().is_empty(),
             "the shared platform must not be used for a DPU"
         );
     }
@@ -2972,7 +2983,7 @@ mod tests {
             &recording_gracefully(&handed),
         );
         assert!(handed.into_inner().is_empty());
-        assert!(p.calls.is_empty());
+        assert!(p.calls().is_empty());
         assert!(log.logged(
             log::Level::Error,
             "Unable to get module-index for key DPU9 to set admin-state 1"
@@ -3035,7 +3046,7 @@ mod tests {
             config_updater::Event::Del,
             &recording_gracefully(&handed),
         );
-        assert!(p.calls.is_empty());
+        assert!(p.calls().is_empty());
         assert!(log.logged(
             log::Level::Error,
             "Failed to look up module LINE-CARD1 to set admin-state 1: "
@@ -3047,7 +3058,7 @@ mod tests {
             config_updater::Event::Del,
             &recording_gracefully(&handed),
         );
-        assert_eq!(p.calls, vec!["admin(modules[0],true)".to_string()]);
+        assert_eq!(p.calls(), vec!["admin(modules[0],true)".to_string()]);
         assert!(handed.into_inner().is_empty());
     }
 
@@ -3071,7 +3082,7 @@ mod tests {
             config_updater::Event::Del,
             &recording_gracefully(&handed),
         );
-        assert_eq!(p.calls, vec!["admin(modules[0],true)".to_string()]);
+        assert_eq!(p.calls(), vec!["admin(modules[0],true)".to_string()]);
         assert_eq!(
             handed.into_inner(),
             vec!["graceful(modules[0],false)".to_string()]
@@ -3121,7 +3132,7 @@ mod tests {
         );
 
         assert_eq!(
-            p.calls,
+            p.calls(),
             vec![
                 "unlock(modules[0])".to_string(),
                 "clear_halt(modules[0])".to_string()
@@ -3206,7 +3217,7 @@ mod tests {
             "Error in run: DPU0: cannot read its CHASSIS_MODULE row"
         ));
         assert!(
-            p.calls.iter().any(|c| c == "unlock(modules[0])"),
+            p.calls().iter().any(|c| c == "unlock(modules[0])"),
             "the flags are still cleared; only the shutdown is withheld"
         );
     }
@@ -3293,10 +3304,7 @@ mod tests {
             fail: bool,
         }
         impl PlatformApi for Dpus {
-            fn get_modules(
-                &mut self,
-                _cols: ModuleInfoCols,
-            ) -> Result<Vec<ModuleInfo>, PlatformError> {
+            fn get_modules(&self, _cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
                 if self.fail {
                     return Err(PlatformError::Backend("midplane down".into()));
                 }
@@ -3397,7 +3405,7 @@ mod tests {
         struct Answering;
         impl PlatformApi for Answering {
             fn get_chassis_info(
-                &mut self,
+                &self,
                 _cols: ChassisInfoCols,
             ) -> Result<platform_api::ChassisInfo, PlatformError> {
                 Ok(platform_api::ChassisInfo {
@@ -3832,7 +3840,7 @@ mod tests {
         .await;
         // Nothing to assert on the app DB from here; what matters is that the
         // pass completed without reaching for a redis that is not there.
-        assert_eq!(p.reads, 2);
+        assert_eq!(p.reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     // ── the three shapes, and the wiring that picks between them ──────────────
@@ -3864,20 +3872,20 @@ mod tests {
 
     impl PlatformApi for Shaped {
         fn get_chassis_info(
-            &mut self,
+            &self,
             _cols: ChassisInfoCols,
         ) -> Result<platform_api::ChassisInfo, PlatformError> {
             self.info
                 .clone()
                 .ok_or(PlatformError::Backend("no chassis".into()))
         }
-        fn get_modules(&mut self, _cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
+        fn get_modules(&self, _cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
             Ok(self.modules.clone())
         }
         /// A midplane that did not come up answers False, the way the base
         /// class documents it -- not an error, which is what the port used
         /// to wait for, so a False read as initialised.
-        fn init_midplane_switch(&mut self) -> Result<Option<bool>, PlatformError> {
+        fn init_midplane_switch(&self) -> Result<Option<bool>, PlatformError> {
             Ok(Some(self.midplane_ok))
         }
     }
@@ -3964,11 +3972,11 @@ mod tests {
 
         struct Recording {
             info: ChassisInfo,
-            asked: Vec<ChassisInfoCols>,
+            asked: std::sync::Mutex<Vec<ChassisInfoCols>>,
         }
         impl PlatformApi for Recording {
-            fn get_chassis_info(&mut self, cols: C) -> Result<ChassisInfo, PlatformError> {
-                self.asked.push(cols);
+            fn get_chassis_info(&self, cols: C) -> Result<ChassisInfo, PlatformError> {
+                self.asked.lock().unwrap().push(cols);
                 Ok(self.info.clone())
             }
         }
@@ -3995,7 +4003,7 @@ mod tests {
         ] {
             let mut p = Recording {
                 info,
-                asked: Vec::new(),
+                asked: std::sync::Mutex::new(Vec::new()),
             };
             let told = match shape(&mut p) {
                 Ok(Shape::Modular(_)) => "modular",
@@ -4007,7 +4015,7 @@ mod tests {
                 Err(code) => panic!("{kind}: exited {code}"),
             };
             assert_eq!(told, kind);
-            assert_eq!(p.asked, asked, "{kind}");
+            assert_eq!(*p.asked.lock().unwrap(), asked, "{kind}");
         }
     }
 
@@ -4475,50 +4483,59 @@ mod tests {
         refuse: &'static str,
         /// How the refused call answers; an error if None.
         refusal: Option<Result<Option<bool>, PlatformError>>,
-        calls: Vec<String>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Refusing {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     impl PlatformApi for Refusing {
-        fn get_module_key(&mut self, name: &str) -> Result<Option<DeviceKey>, PlatformError> {
+        fn get_module_key(&self, name: &str) -> Result<Option<DeviceKey>, PlatformError> {
             Ok(Some(key_of(name)))
         }
         fn set_module_state_transition(
-            &mut self,
+            &self,
             m: &DeviceKey,
             _t: &str,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("lock({m})"));
+            self.calls.lock().unwrap().push(format!("lock({m})"));
             Ok(Some(true))
         }
         fn clear_module_state_transition(
-            &mut self,
+            &self,
             m: &DeviceKey,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("unlock({m})"));
+            self.calls.lock().unwrap().push(format!("unlock({m})"));
             Ok(Some(true))
         }
-        fn module_pre_shutdown(&mut self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("pre({m})"));
+        fn module_pre_shutdown(&self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
+            self.calls.lock().unwrap().push(format!("pre({m})"));
             self.answer("module_pre_shutdown")
         }
-        fn module_post_startup(&mut self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("post({m})"));
+        fn module_post_startup(&self, m: &DeviceKey) -> Result<Option<bool>, PlatformError> {
+            self.calls.lock().unwrap().push(format!("post({m})"));
             self.answer("module_post_startup")
         }
         fn set_module_admin_state(
-            &mut self,
+            &self,
             m: &DeviceKey,
             up: bool,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("admin({m},{up})"));
+            self.calls.lock().unwrap().push(format!("admin({m},{up})"));
             self.answer("set_module_admin_state")
         }
         fn set_module_admin_state_gracefully(
-            &mut self,
+            &self,
             m: &DeviceKey,
             up: bool,
         ) -> Result<Option<bool>, PlatformError> {
-            self.calls.push(format!("graceful({m},{up})"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("graceful({m},{up})"));
             self.answer("set_module_admin_state_gracefully")
         }
     }
@@ -4565,7 +4582,7 @@ mod tests {
                 let error = "DPU0: Power-cycle failed: platform error: refused";
                 assert_eq!(log.logged(log::Level::Error, error), failed, "{said}");
                 assert_eq!(
-                    p.calls.last().map(String::as_str),
+                    p.calls().last().map(String::as_str),
                     Some("unlock(modules[0])")
                 );
             }
@@ -4592,12 +4609,12 @@ mod tests {
                 "the lock was taken"
             );
             assert_eq!(
-                p.calls.last().map(String::as_str),
+                p.calls().last().map(String::as_str),
                 Some("unlock(modules[0])"),
                 "{refuse} failing must not leave the lock held"
             );
             assert_eq!(
-                p.calls.len(),
+                p.calls().len(),
                 6,
                 "{refuse} failing must not stop the sequence"
             );
@@ -4620,7 +4637,7 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            p.calls,
+            p.calls(),
             vec!["lock(modules[0])", "pre(modules[0])", "unlock(modules[0])"]
         );
         assert!(log.logged(
@@ -4672,7 +4689,7 @@ mod tests {
             &recording_gracefully(&handed),
         );
         assert_eq!(
-            p.calls,
+            p.calls(),
             vec![
                 "admin(modules[0],true)".to_string(),
                 "admin(modules[1],true)".to_string(),
@@ -5167,14 +5184,14 @@ mod tests {
     async fn a_dpu_plane_read_that_fails_answers_from_the_databases_until_it_recovers() {
         let log = pmon_common::logging::capture();
         tokio::time::pause();
-        struct Flaky(usize);
+        struct Flaky(std::sync::atomic::AtomicUsize);
         impl PlatformApi for Flaky {
             fn get_chassis_info(
-                &mut self,
+                &self,
                 _cols: ChassisInfoCols,
             ) -> Result<platform_api::ChassisInfo, PlatformError> {
-                self.0 += 1;
-                if self.0 <= 2 {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 2 {
                     return Err(PlatformError::Backend("ipc timeout".into()));
                 }
                 Ok(platform_api::ChassisInfo {
@@ -5199,7 +5216,7 @@ mod tests {
             port_table: Some(&port_table),
             system_ready: Some(&system_ready),
         };
-        let mut p = Flaky(0);
+        let mut p = Flaky(std::sync::atomic::AtomicUsize::new(0));
         let mut cycles = Cycles::Fixed {
             remaining: 3,
             code: 143,
@@ -5207,7 +5224,10 @@ mod tests {
         let code = run_dpu_loop(&mut p, "DPU0", None, sources, &t, &mut cycles).await;
 
         assert_eq!(code, 143);
-        assert!(p.0 > 2, "the platform was asked again after failing");
+        assert!(
+            p.0.load(std::sync::atomic::Ordering::Relaxed) > 2,
+            "the platform was asked again after failing"
+        );
         assert!(log.logged(
             log::Level::Error,
             "Failed to read the plane state, answering from the databases: \
@@ -5233,7 +5253,7 @@ mod tests {
         struct Answering;
         impl PlatformApi for Answering {
             fn get_chassis_info(
-                &mut self,
+                &self,
                 _cols: ChassisInfoCols,
             ) -> Result<platform_api::ChassisInfo, PlatformError> {
                 Ok(platform_api::ChassisInfo {
@@ -5398,7 +5418,7 @@ mod tests {
         struct Says;
         impl PlatformApi for Says {
             fn get_module_midplane_down_reason(
-                &mut self,
+                &self,
                 module: &DeviceKey,
             ) -> Result<platform_api::ModuleMidplaneDownReason, PlatformError> {
                 Ok(platform_api::ModuleMidplaneDownReason {
@@ -5451,10 +5471,7 @@ mod tests {
     async fn an_online_dpu_keeps_its_planes_when_the_daemon_starts() {
         struct Projected(ModuleInfo);
         impl PlatformApi for Projected {
-            fn get_modules(
-                &mut self,
-                cols: ModuleInfoCols,
-            ) -> Result<Vec<ModuleInfo>, PlatformError> {
+            fn get_modules(&self, cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
                 let mut m = self.0.clone();
                 if cols.bits() & ModuleInfoCols::OPER_STATUS.bits() == 0 {
                     m.oper_status = None;
@@ -5510,10 +5527,7 @@ mod tests {
     async fn a_planned_reboot_is_read_live_and_suppresses_the_power_cycle() {
         struct Rebooting(ModuleInfo);
         impl PlatformApi for Rebooting {
-            fn get_modules(
-                &mut self,
-                cols: ModuleInfoCols,
-            ) -> Result<Vec<ModuleInfo>, PlatformError> {
+            fn get_modules(&self, cols: ModuleInfoCols) -> Result<Vec<ModuleInfo>, PlatformError> {
                 let mut m = self.0.clone();
                 if cols.bits() & ModuleInfoCols::STATE_TRANSITION.bits() == 0 {
                     m.state_transition = None;
@@ -5521,7 +5535,7 @@ mod tests {
                 Ok(vec![m])
             }
             fn get_module_state_transition(
-                &mut self,
+                &self,
                 key: &DeviceKey,
             ) -> Result<Option<bool>, PlatformError> {
                 assert_eq!(key, &self.0.key);
