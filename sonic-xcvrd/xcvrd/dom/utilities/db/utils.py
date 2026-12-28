@@ -266,6 +266,11 @@ class DBUtils:
             # Initialize metadata tables for the first update
             self._initialize_metadata_tables(logical_port_name, curr_flag_dict,
                                             flag_change_count_table, flag_last_set_time_table, flag_last_clear_time_table)
+            # Report flags that are already set on the first read
+            for flag_key, curr_flag_value in curr_flag_dict.items():
+                if self.is_flag_set(curr_flag_value):
+                    self.on_flag_change(logical_port_name, flag_key, curr_flag_value,
+                                        table_name_for_logging, initial=True)
             return
 
         db_flags_value_dict = dict(db_flags_value_dict)
@@ -280,6 +285,30 @@ class DBUtils:
                                            flag_values_dict_update_time, flag_change_count_table,
                                            flag_last_set_time_table, flag_last_clear_time_table,
                                            table_name_for_logging)
+                self.on_flag_change(logical_port_name, flag_key, curr_flag_value,
+                                    table_name_for_logging)
+
+    @staticmethod
+    def is_flag_set(flag_value):
+        """
+        Returns True if the flag value means "set" (True or the string 'True').
+        """
+        return str(flag_value).strip() == 'True'
+
+    def on_flag_change(self, logical_port_name, flag_key, curr_flag_value,
+                       table_name_for_logging, initial=False):
+        """
+        Called when a flag changes value, and on the first read for flags that are already set.
+        Does nothing by default; subclasses override it to act on specific flags.
+
+        Args:
+            logical_port_name (str): Logical port name.
+            flag_key (str): The flag key.
+            curr_flag_value: The new flag value.
+            table_name_for_logging (str): Name of the table for logging purposes.
+            initial (bool): True on the first read of the port's flags (no previous value).
+        """
+        pass
 
     def beautify_info_dict(self, info_dict):
         for k, v in info_dict.items():
