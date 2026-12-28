@@ -385,6 +385,7 @@ impl Updater {
             ("is_replaceable", fmt::bool(row.is_replaceable)),
             ("input_current", fmt::number(reading(row.input_current))),
             ("input_voltage", fmt::number(reading(row.input_voltage))),
+            ("input_power", fmt::number(reading(row.input_power))),
             (
                 "max_power",
                 fmt::number(reading(row.maximum_supplied_power)),
@@ -521,7 +522,7 @@ pub(crate) mod tests {
             power: Some(Number::Float(60.0)),
             input_voltage: Some(Number::Float(220.0)),
             input_current: Some(Number::Float(0.3)),
-            input_power: None,
+            input_power: Some(Number::Float(66.0)),
             temperature: Some(Number::Float(40.0)),
             temperature_high_threshold: Some(Threshold::Float(60.0)),
             voltage_high_threshold: Some(Threshold::Float(13.0)),
@@ -590,6 +591,7 @@ pub(crate) mod tests {
         assert_eq!(f("voltage_max_threshold").as_deref(), Some("13.0"));
         assert_eq!(f("temp").as_deref(), Some("40.0"));
         assert_eq!(f("max_power").as_deref(), Some("1000.0"));
+        assert_eq!(f("input_power").as_deref(), Some("66.0"));
         assert_eq!(
             db.entity.field("PSU 1", "parent_name").as_deref(),
             Some("chassis 1")
@@ -696,6 +698,7 @@ pub(crate) mod tests {
             "power",
             "max_power",
             "input_voltage",
+            "input_power",
         ] {
             assert_eq!(
                 db.psu.field("PSU 1", field).as_deref(),

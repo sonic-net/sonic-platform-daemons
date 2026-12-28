@@ -201,6 +201,7 @@ class TestDaemonPsud(object):
              (psud.PSU_INFO_FRU_FIELD, 'True'),
              (psud.PSU_INFO_IN_VOLTAGE_FIELD, '220.25'),
              (psud.PSU_INFO_IN_CURRENT_FIELD, '0.72'),
+             (psud.PSU_INFO_IN_POWER_FIELD, '158.5'),
              (psud.PSU_INFO_POWER_MAX_FIELD, 'N/A'),
              (psud.PSU_INFO_PRESENCE_FIELD, 'true'),
              (psud.PSU_INFO_STATUS_FIELD, 'true'),
