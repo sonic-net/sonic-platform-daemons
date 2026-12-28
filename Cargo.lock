@@ -1106,21 +1106,26 @@ version = "0.1.0"
 source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
 
 [[package]]
+name = "platform-api"
+version = "0.1.0"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=6bd7fa4133d4ee10ed610f9125f549729bf06b08#6bd7fa4133d4ee10ed610f9125f549729bf06b08"
+
+[[package]]
 name = "platform-provider"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=6bd7fa4133d4ee10ed610f9125f549729bf06b08#6bd7fa4133d4ee10ed610f9125f549729bf06b08"
 dependencies = [
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=6bd7fa4133d4ee10ed610f9125f549729bf06b08)",
  "platform-pyo3",
 ]
 
 [[package]]
 name = "platform-pyo3"
 version = "0.1.0"
-source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6#5b237c020662cdd9d4864c1499deaacb82a2dfa6"
+source = "git+https://github.com/sonic-net/sonic-platform-common.git?rev=6bd7fa4133d4ee10ed610f9125f549729bf06b08#6bd7fa4133d4ee10ed610f9125f549729bf06b08"
 dependencies = [
  "libc",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=6bd7fa4133d4ee10ed610f9125f549729bf06b08)",
  "pyo3",
 ]
 
@@ -1130,7 +1135,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "pyo3",
  "swss-common",
  "syslog",
@@ -1613,7 +1618,7 @@ dependencies = [
  "chrono",
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "serde_json",
@@ -1628,7 +1633,7 @@ version = "1.0.0"
 dependencies = [
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "tempfile",
@@ -1641,7 +1646,7 @@ version = "1.0.0"
 dependencies = [
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "tokio",
@@ -1654,7 +1659,7 @@ dependencies = [
  "chrono",
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "serde_json",
@@ -1668,7 +1673,7 @@ version = "1.0.0"
 dependencies = [
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "tokio",
@@ -1681,7 +1686,7 @@ dependencies = [
  "chrono",
  "clap",
  "log",
- "platform-api",
+ "platform-api 0.1.0 (git+https://github.com/sonic-net/sonic-platform-common.git?rev=5b237c020662cdd9d4864c1499deaacb82a2dfa6)",
  "platform-provider",
  "pmon-common",
  "serde_json",
