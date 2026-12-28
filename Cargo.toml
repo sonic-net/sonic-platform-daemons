@@ -10,6 +10,7 @@ members  = [
     "crates/stormond",
     "crates/syseepromd",
     "crates/thermalctld",
+    "crates/xcvrd",
     "crates/ycabled",
 ]
 resolver = "2"
