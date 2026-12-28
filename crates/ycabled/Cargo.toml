@@ -37,7 +37,7 @@ tonic = { version = "0.12", features = ["tls"] }
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
