@@ -1182,8 +1182,10 @@ class TestGracefulShutdownHandler:
         graceful_shutdown.controller.power_off = MagicMock(
             return_value=bmcctld.PowerCallResult.CONFIRMED)
         operation = _make_operation(bmcctld.ACTION_GRACEFUL_SHUTDOWN)
-        with patch.object(operation.cancel, 'wait', side_effect=lambda _delay: False), \
-                patch('bmcctld.time.monotonic', side_effect=[0, 0, 0, 0, 2]):
+        clock = FakeClock()
+        with patch.object(operation.cancel, 'wait',
+                          side_effect=lambda delay: clock.advance(delay) or False), \
+                patch('bmcctld.time.monotonic', side_effect=clock):
             outcome = graceful_shutdown.execute(
                 operation, MagicMock(return_value=requester))
         assert outcome == (
