@@ -36,6 +36,147 @@ class TestDaemonPsud(object):
     Test cases to cover functionality in DaemonPsud class
     """
 
+    @pytest.fixture
+    def startup_state(self, monkeypatch):
+        chassis = MockChassis()
+        chassis._psu_list = [MockPsu('psu1', 1), MockPsu('psu2', 2, False)]
+        chassis._pdb_list = [MockPsu('PDB 1', 1)]
+        monkeypatch.setattr(psud, 'platform_chassis', chassis)
+        monkeypatch.setattr(psud, 'platform_psuutil', None)
+        tables = {
+            name: psud.swsscommon.Table(None, name)
+            for name in (psud.CHASSIS_INFO_TABLE, psud.PSU_INFO_TABLE,
+                         psud.FAN_INFO_TABLE, psud.PHYSICAL_ENTITY_INFO_TABLE)
+        }
+        monkeypatch.setattr(psud.swsscommon, 'Table', lambda db, name: tables[name])
+        tables[psud.CHASSIS_INFO_TABLE].mock_dict[psud.CHASSIS_INFO_KEY] = {
+            'psu_num': '2', 'pdb_num': '1',
+        }
+        tables[psud.PSU_INFO_TABLE].mock_dict = {
+            name: {'presence': 'true', 'status': 'false'}
+            for name in ('PSU 1', 'PSU 2', 'psu1', 'psu2', 'PDB 1')
+        }
+        tables[psud.PHYSICAL_ENTITY_INFO_TABLE].mock_dict = {
+            'PSU 1': {'position_in_parent': '1'},
+            'CPU Temp': {'parent_name': 'chassis 1'},
+        }
+        return chassis, tables
+
+    @pytest.mark.parametrize('names', [('psu1', 'psu2'), ('PSU 1', 'PSU 2')])
+    @pytest.mark.parametrize('restored_only', [False, True])
+    def test_startup_reconciles_psu_keys(self, startup_state, names, restored_only):
+        chassis, tables = startup_state
+        chassis._psu_list = [MockPsu(names[0], 1), MockPsu(names[1], 2, False)]
+        psu_table = tables[psud.PSU_INFO_TABLE]
+        if restored_only:
+            for name in names:
+                psu_table.mock_dict.pop(name)
+        expected_names = set(names) | {'PDB 1'}
+        existing_names = set(psu_table.mock_dict) & expected_names
+        entity_info = dict(tables[psud.PHYSICAL_ENTITY_INFO_TABLE].mock_dict)
+
+        daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+
+        assert set(psu_table.mock_dict) == existing_names
+        assert tables[psud.PHYSICAL_ENTITY_INFO_TABLE].mock_dict == entity_info
+        daemon_psud.update_psu_data()
+        daemon_psud.update_pdb_data()
+        assert set(psu_table.mock_dict) == expected_names
+        assert psu_table.mock_dict[names[0]]['status'] == 'true'
+        assert psu_table.mock_dict[names[1]]['presence'] == 'false'
+        assert psu_table.mock_dict['PDB 1']['status'] == 'true'
+
+    @pytest.mark.parametrize('overrides', [
+        {'get_num_psus': 1, 'get_num_pdbs': 2},
+        {'get_all_psus': []},
+        {'get_all_pdbs': []},
+    ])
+    def test_startup_preserves_keys_with_incomplete_inventory(
+            self, startup_state, monkeypatch, overrides):
+        chassis, tables = startup_state
+        for method, result in overrides.items():
+            monkeypatch.setattr(chassis, method, mock.Mock(return_value=result))
+        existing = dict(tables[psud.PSU_INFO_TABLE].mock_dict)
+
+        with mock.patch.object(psud.DaemonPsud, 'log_warning') as log_warning:
+            daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+            assert tables[psud.PSU_INFO_TABLE].mock_dict == existing
+            log_warning.assert_any_call(
+                'Skipping stale PSU cleanup: power inventory is incomplete or invalid')
+
+    @pytest.mark.parametrize('owner, method', [
+        ('chassis', 'get_num_psus'), ('chassis', 'get_all_psus'),
+        ('chassis', 'get_num_pdbs'), ('chassis', 'get_all_pdbs'),
+        ('psu', 'get_name'), ('pdb', 'get_name'),
+    ])
+    def test_startup_preserves_keys_on_inventory_error(
+            self, startup_state, monkeypatch, owner, method):
+        chassis, tables = startup_state
+        target = {
+            'chassis': chassis, 'psu': chassis._psu_list[0],
+            'pdb': chassis._pdb_list[0],
+        }[owner]
+        monkeypatch.setattr(target, method, mock.Mock(
+            side_effect=RuntimeError('inventory unavailable')))
+        existing = dict(tables[psud.PSU_INFO_TABLE].mock_dict)
+        counts = dict(tables[psud.CHASSIS_INFO_TABLE].mock_dict)
+
+        with mock.patch.object(psud.DaemonPsud, 'log_warning') as log_warning:
+            daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+            assert tables[psud.PSU_INFO_TABLE].mock_dict == existing
+            assert tables[psud.CHASSIS_INFO_TABLE].mock_dict == counts
+            log_warning.assert_any_call(
+                'Skipping stale PSU cleanup: power inventory is incomplete or invalid')
+
+    @pytest.mark.parametrize('name', [None, '', 'N/A', 'psu2'])
+    def test_startup_preserves_keys_with_invalid_names(
+            self, startup_state, monkeypatch, name):
+        chassis, tables = startup_state
+        monkeypatch.setattr(chassis._psu_list[0], 'get_name',
+                            mock.Mock(return_value=name))
+        existing = dict(tables[psud.PSU_INFO_TABLE].mock_dict)
+
+        with mock.patch.object(psud.DaemonPsud, 'log_warning') as log_warning:
+            daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+            assert tables[psud.PSU_INFO_TABLE].mock_dict == existing
+            log_warning.assert_any_call(
+                'Skipping stale PSU cleanup: power inventory is incomplete or invalid')
+
+    @pytest.mark.parametrize('legacy', [False, True])
+    def test_startup_preserves_keys_without_inventory(
+            self, startup_state, monkeypatch, legacy):
+        chassis, tables = startup_state
+        chassis._psu_list = []
+        chassis._pdb_list = []
+        if legacy:
+            monkeypatch.setattr(psud, 'platform_chassis', None)
+            psuutil = mock.Mock()
+            psuutil.get_num_psus.return_value = 2
+            monkeypatch.setattr(psud.DaemonPsud, 'load_platform_util',
+                                mock.Mock(return_value=psuutil))
+        existing = dict(tables[psud.PSU_INFO_TABLE].mock_dict)
+
+        with mock.patch.object(psud.DaemonPsud, 'log_warning') as log_warning:
+            daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+            assert tables[psud.PSU_INFO_TABLE].mock_dict == existing
+            log_warning.assert_any_call(
+                'Skipping stale PSU cleanup: power inventory is incomplete or invalid')
+
+    @pytest.mark.parametrize('method', ['getKeys', '_del'])
+    def test_startup_logs_cleanup_db_error(
+            self, startup_state, monkeypatch, method):
+        chassis, tables = startup_state
+        monkeypatch.setattr(tables[psud.PSU_INFO_TABLE], method, mock.Mock(
+            side_effect=RuntimeError('BUSY Redis is busy running a script')))
+
+        with mock.patch.object(psud.DaemonPsud, 'log_error') as log_error:
+            daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
+            log_error.assert_called_once_with(
+                'Failed to remove stale PSU data from DB: '
+                'BUSY Redis is busy running a script')
+            daemon_psud.update_psu_data()
+            assert tables[psud.PSU_INFO_TABLE].mock_dict['psu1']['status'] == 'true'
+
     def test_signal_handler(self):
         psud.platform_chassis = MockChassis()
         daemon_psud = psud.DaemonPsud(SYSLOG_IDENTIFIER)
