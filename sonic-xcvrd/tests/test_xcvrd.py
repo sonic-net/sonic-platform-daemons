@@ -1965,6 +1965,72 @@ class TestXcvrdScript(object):
         with patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=False)):
             self._check_notify_media_setting(1)
 
+    @pytest.mark.parametrize('gearbox_lanes', [{}, {'Ethernet0': 2}], ids=['no-gearbox', 'gearbox'])
+    @patch.object(common, '_wrapper_get_presence', MagicMock(return_value=True))
+    @patch.object(common, 'is_cmis_api', MagicMock(return_value=False))
+    @patch.object(media_settings_parser, 'g_dict', media_settings_dict)
+    def test_notify_media_setting_retries_after_missing_config(self, gearbox_lanes):
+        logical_port = 'Ethernet0'
+        transceiver_dict = {1: {
+            'manufacturer': 'TestVendor',
+            'model': 'TestModel',
+            'cable_type': 'Length Cable Assembly(m)',
+            'cable_length': '1',
+            'specification_compliance': "{'10/40G Ethernet Compliance Code': '40GBASE-CR4'}",
+            'type_abbrv_name': 'QSFP28',
+        }}
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent(logical_port, 1, 0, PortChangeEvent.PORT_ADD))
+        xcvr_table_helper = XcvrTableHelper([])
+        cfg_port_tbl = MagicMock(get=MagicMock(return_value=(False, [])))
+        app_port_tbl = MagicMock()
+        state_port_tbl = MagicMock(get=MagicMock(return_value=(False, [])))
+        xcvr_table_helper.cfg_port_tbl[0] = cfg_port_tbl
+        xcvr_table_helper.app_port_tbl[0] = app_port_tbl
+        xcvr_table_helper.state_port_tbl[0] = state_port_tbl
+
+        with patch.object(xcvr_table_helper, 'get_gearbox_line_lanes_dict', return_value=gearbox_lanes), \
+                patch.object(common, 'get_port_device', return_value=MagicMock()), \
+                patch.object(media_settings_parser, 'get_media_settings_key',
+                             wraps=media_settings_parser.get_media_settings_key) as get_key:
+            media_settings_parser.notify_media_setting(logical_port, transceiver_dict, xcvr_table_helper, port_mapping)
+
+            cfg_port_tbl.get.assert_called_once_with(logical_port)
+            get_key.assert_not_called()
+            app_port_tbl.set.assert_not_called()
+            state_port_tbl.set.assert_not_called()
+
+            cfg_port_tbl.get.return_value = (True, [('speed', '40000'), ('lanes', '1,2,3,4')])
+            media_settings_parser.notify_media_setting(logical_port, transceiver_dict, xcvr_table_helper, port_mapping)
+
+        get_key.assert_called_once_with(1, transceiver_dict, 40000, gearbox_lanes.get(logical_port, 4))
+        app_port_tbl.set.assert_called_once()
+        port, settings = app_port_tbl.set.call_args.args
+        assert port == logical_port
+        assert dict(settings) == {'preemphasis': ','.join(['0x16440A'] * 4)}
+        state_port_tbl.set.assert_called_once_with(
+            logical_port, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY, NPU_SI_SETTINGS_NOTIFIED_VALUE)])
+
+    @pytest.mark.parametrize('port_speed, lane_count', [(0, 4), (-1, 4), (40000, 0), (40000, -1)])
+    @patch.object(common, '_wrapper_get_presence', MagicMock(return_value=True))
+    @patch.object(media_settings_parser, 'g_dict', media_settings_dict)
+    @patch.object(media_settings_parser, 'get_media_settings_key')
+    def test_notify_media_setting_skips_non_positive_speed_or_lanes(self, get_key, port_speed, lane_count):
+        xcvr_table_helper = MagicMock(spec=XcvrTableHelper)
+        xcvr_table_helper.is_npu_si_settings_update_required.return_value = True
+        logical_port = 'Ethernet0'
+        xcvr_table_helper.get_gearbox_line_lanes_dict.return_value = {logical_port: 2}
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent(logical_port, 1, 0, PortChangeEvent.PORT_ADD))
+
+        with patch.object(media_settings_parser, 'get_speed_lane_count_and_subport',
+                          return_value=(port_speed, lane_count, 0)):
+            media_settings_parser.notify_media_setting(logical_port, {1: {}}, xcvr_table_helper, port_mapping)
+
+        get_key.assert_not_called()
+        xcvr_table_helper.get_app_port_tbl.return_value.set.assert_not_called()
+        xcvr_table_helper.get_state_port_tbl.return_value.set.assert_not_called()
+
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
     @patch('xcvrd.xcvrd.XcvrTableHelper.get_cfg_port_tbl', MagicMock())

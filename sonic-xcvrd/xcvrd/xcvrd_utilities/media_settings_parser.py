@@ -570,6 +570,11 @@ def notify_media_setting(logical_port_name, transceiver_dict,
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
 
     port_speed, lane_count, subport_num = get_speed_lane_count_and_subport(logical_port_name, xcvr_table_helper.get_cfg_port_tbl(asic_index))
+    if port_speed <= 0 or lane_count <= 0:
+        helper_logger.log_notice("Notify media setting: Skip lport {} with speed {} and lane count {}".format(
+            logical_port_name, port_speed, lane_count))
+        return
+
     gearbox_lanes_dict = xcvr_table_helper.get_gearbox_line_lanes_dict() or {}
 
     ganged_port = False
