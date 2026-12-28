@@ -3527,6 +3527,84 @@ class TestBmcctldDaemonDispatch:
 
     # -- the live guard --
 
+    @pytest.mark.parametrize("command", [bmcctld.CMD_POWER_OFF, bmcctld.CMD_GRACEFUL_SHUT])
+    def test_rack_removal_offline_but_powered_on_applies_off_control(self, chassis, command):
+        """A partial-power OFFLINE sample must not complete a command without off control."""
+        daemon = _make_daemon(chassis)
+        assert daemon.controller.power_on(daemon.stop_event) == bmcctld.PowerCallResult.CONFIRMED
+        chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_OFFLINE)
+        assert chassis.switch_host.get_admin_state() is True
+        daemon.policy_reader.get_graceful_shutdown_timeout = MagicMock(return_value=0)
+        original_set_admin_state = chassis.switch_host.set_admin_state
+
+        def apply_admin_state(up):
+            assert _host_state(daemon)[bmcctld.FIELD_DEVICE_POWER_STATE] == bmcctld.SWITCH_HOST_POWERING_OFF
+            assert _rm_row(daemon, "CMD_OFF")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_IN_PROGRESS
+            original_set_admin_state(up)
+
+        daemon.event_handler._handle_rack_mgr_command("CMD_OFF", {
+            bmcctld.FIELD_COMMAND: command,
+            bmcctld.FIELD_STATUS: bmcctld.CMD_STATUS_PENDING})
+        item = _dequeue_item(daemon.action_queue)
+        callback = MagicMock(wraps=item.on_complete)
+        with patch.object(chassis.switch_host, "set_admin_state",
+                          side_effect=apply_admin_state) as set_admin_state, \
+                patch.object(daemon.controller, "_update_host_state",
+                             wraps=daemon.controller._update_host_state) as publish_state:
+            daemon._execute_action_item(_with_callback(item, callback))
+
+        set_admin_state.assert_called_once_with(False)
+        assert chassis.switch_host.get_admin_state() is False
+        expected_labels = [bmcctld.SWITCH_HOST_POWERING_OFF, bmcctld.POWER_STATE_OFF]
+        if command == bmcctld.CMD_GRACEFUL_SHUT:
+            expected_labels.insert(0, bmcctld.SWITCH_HOST_GRACEFUL_SHUTTING_DOWN)
+        assert [c.args[0] for c in publish_state.call_args_list] == expected_labels
+        state = _host_state(daemon)
+        assert state[bmcctld.FIELD_DEVICE_POWER_STATE] == bmcctld.POWER_STATE_OFF
+        assert state[bmcctld.FIELD_DEVICE_STATUS] == bmcctld.SWITCH_HOST_OFFLINE
+        assert state[bmcctld.FIELD_OP_RESULT] == (
+            bmcctld.OP_RESULT_SUCCESS if command == bmcctld.CMD_POWER_OFF
+            else bmcctld.OP_RESULT_SUCCESS_FORCED)
+        module = dict(daemon.controller.chassis_module_info_table.get(bmcctld.SWITCH_HOST_MODULE_KEY)[1])
+        assert module[bmcctld.CHASSIS_MODULE_INFO_OPERSTATUS_FIELD] == bmcctld.SWITCH_HOST_OFFLINE
+        callback.assert_called_once_with(True)
+        row = _rm_row(daemon, "CMD_OFF")
+        assert (row[bmcctld.FIELD_STATUS], row[bmcctld.FIELD_RESULT]) == (bmcctld.CMD_STATUS_DONE, "SUCCESS")
+
+    @pytest.mark.parametrize("command", [bmcctld.CMD_POWER_OFF, bmcctld.CMD_GRACEFUL_SHUT])
+    @pytest.mark.parametrize("failure", ["platform_exception", "verification_timeout"])
+    def test_rack_removal_offline_but_powered_on_propagates_failure(self, chassis, command, failure):
+        """Failed off control must retain an unconfirmed label and fail the command."""
+        daemon = _make_daemon(chassis)
+        assert daemon.controller.power_on(daemon.stop_event) == bmcctld.PowerCallResult.CONFIRMED
+        chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_OFFLINE)
+        daemon.policy_reader.get_graceful_shutdown_timeout = MagicMock(return_value=0)
+        daemon.controller._verify_oper_status = MagicMock(return_value=bmcctld.PowerCallResult.NOT_CONFIRMED)
+        platform_call = MagicMock(wraps=chassis.switch_host.set_admin_state)
+        if failure == "platform_exception":
+            platform_call.side_effect = RuntimeError("off-control failed")
+        chassis.switch_host.set_admin_state = platform_call
+        daemon.event_handler._handle_rack_mgr_command("CMD_OFF", {
+            bmcctld.FIELD_COMMAND: command,
+            bmcctld.FIELD_STATUS: bmcctld.CMD_STATUS_PENDING})
+        item = _dequeue_item(daemon.action_queue)
+        callback = MagicMock(wraps=item.on_complete)
+
+        daemon._execute_action_item(_with_callback(item, callback))
+
+        platform_call.assert_called_once_with(False)
+        assert chassis.switch_host.get_admin_state() is (failure == "platform_exception")
+        callback.assert_called_once_with(False)
+        row = _rm_row(daemon, "CMD_OFF")
+        assert (row[bmcctld.FIELD_STATUS], row[bmcctld.FIELD_RESULT]) == (bmcctld.CMD_STATUS_FAILED, "ERROR")
+        state = _host_state(daemon)
+        assert state[bmcctld.FIELD_DEVICE_POWER_STATE] == bmcctld.SWITCH_HOST_POWERING_OFF
+        assert state[bmcctld.FIELD_OP_RESULT] == bmcctld.OP_RESULT_POWER_OFF_FAILED
+        if failure == "platform_exception":
+            daemon.controller._verify_oper_status.assert_not_called()
+        else:
+            daemon.controller._verify_oper_status.assert_called_once()
+
     def test_power_off_is_skipped_when_the_host_reads_off_and_is_recorded_off(self, chassis):
         daemon = _make_daemon(chassis)
         daemon.controller.init_host_state()
