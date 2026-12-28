@@ -966,6 +966,19 @@ class TestCriticalEventChecker:
         with patch.object(bmcctld.swsscommon, 'Table', return_value=tbl):
             assert critical_event_checker.has_critical_system_leak() is False
 
+    def test_mixed_case_critical_system_leak(self, critical_event_checker):
+        tbl = Table(None, bmcctld.SYSTEM_LEAK_STATUS_TABLE)
+        _set_table_entry(tbl, bmcctld.SYSTEM_LEAK_STATUS_KEY,
+                         {bmcctld.FIELD_DEVICE_LEAK_STATUS: "Critical"})
+        with patch.object(bmcctld.swsscommon, 'Table', return_value=tbl):
+            assert critical_event_checker.has_critical_system_leak() is True
+
+    def test_mixed_case_critical_rack_mgr_alert(self, critical_event_checker):
+        tbl = Table(None, bmcctld.RACK_MANAGER_ALERT_TABLE)
+        _set_table_entry(tbl, "Inlet_liquid_temperature", {bmcctld.FIELD_SEVERITY: "Critical"})
+        with patch.object(bmcctld.swsscommon, 'Table', return_value=tbl):
+            assert critical_event_checker.has_critical_rack_mgr_alert() is True
+
     def test_has_critical_rack_mgr_alert(self, critical_event_checker):
         tbl = Table(None, bmcctld.RACK_MANAGER_ALERT_TABLE)
         _set_table_entry(tbl, "Inlet_liquid_temperature",
@@ -2155,6 +2168,41 @@ class TestBmcEventHandlerRackMgrCommands:
             "CMD_4B", self._cmd_fvs(bmcctld.CMD_POWER_CYCLE))
         assert _dequeue_item(event_handler.action_queue).action == bmcctld.ACTION_POWER_CYCLE
         event_handler.critical_event_checker.is_power_on_blocked.assert_not_called()
+
+    def test_terminal_rows_are_bounded_oldest_first(self, event_handler, monkeypatch):
+        monkeypatch.setattr(bmcctld, "MAX_RACK_MGR_CMD_ENTRIES", 3)
+        for i in range(5):
+            _set_rm_row("BND_{}".format(i), bmcctld.CMD_POWER_ON, bmcctld.CMD_STATUS_PENDING)
+            event_handler._set_cmd_status("BND_{}".format(i), bmcctld.CMD_STATUS_DONE)
+        assert _rm_row(event_handler, "BND_0") is None
+        assert _rm_row(event_handler, "BND_1") is None
+        for i in (2, 3, 4):
+            assert _rm_row(event_handler, "BND_{}".format(i)) is not None
+
+    def test_refused_command_counts_toward_the_bound(self, event_handler, monkeypatch):
+        """A command refused at admission is FAILED without an action; it is bounded too."""
+        monkeypatch.setattr(bmcctld, "MAX_RACK_MGR_CMD_ENTRIES", 1)
+        event_handler.critical_event_checker.is_power_on_blocked = MagicMock(return_value=True)
+        for key in ("REF_0", "REF_1"):
+            _set_rm_row(key, bmcctld.CMD_POWER_ON, bmcctld.CMD_STATUS_PENDING)
+            event_handler._handle_rack_mgr_command(key, self._cmd_fvs(bmcctld.CMD_POWER_ON))
+        assert _rm_row(event_handler, "REF_0") is None
+        assert _rm_row(event_handler, "REF_1")[bmcctld.FIELD_STATUS] == bmcctld.CMD_STATUS_FAILED
+
+    def test_seed_trims_oldest_terminal_rows_and_keeps_the_rest(self, event_handler, monkeypatch):
+        monkeypatch.setattr(bmcctld, "MAX_RACK_MGR_CMD_ENTRIES", 2)
+        for key, status, ts in (("SEED_A", bmcctld.CMD_STATUS_DONE, "2026-01-01 00:00:01"),
+                                ("SEED_B", bmcctld.CMD_STATUS_FAILED, "2026-01-01 00:00:02"),
+                                ("SEED_C", bmcctld.CMD_STATUS_DONE, "2026-01-01 00:00:03"),
+                                ("SEED_P", bmcctld.CMD_STATUS_PENDING, "2026-01-01 00:00:00")):
+            _rm_table().set(key, FieldValuePairs([
+                (bmcctld.FIELD_COMMAND, bmcctld.CMD_POWER_ON), (bmcctld.FIELD_STATUS, status),
+                (bmcctld.FIELD_LAST_CHANGE_TIMESTAMP, ts)]))
+        event_handler.seed_terminal_cmd_keys()
+        assert _rm_row(event_handler, "SEED_A") is None
+        assert _rm_row(event_handler, "SEED_B") is not None
+        assert _rm_row(event_handler, "SEED_C") is not None
+        assert _rm_row(event_handler, "SEED_P") is not None
 
     def test_already_processed_command_is_skipped(self, event_handler):
         event_handler._set_cmd_status = MagicMock()

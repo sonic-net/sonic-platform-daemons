@@ -208,6 +208,9 @@ HOST_STATE_KEY = "switch-host"
 SYSTEM_LEAK_STATUS_TABLE = "SYSTEM_LEAK_STATUS"
 SYSTEM_LEAK_STATUS_KEY = "system"
 RACK_MANAGER_COMMAND_TABLE = "RACK_MANAGER_COMMAND"
+# Upper bound on terminal (DONE/FAILED) RACK_MANAGER_COMMAND rows kept in STATE_DB;
+# the oldest are deleted first so the table stays bounded.
+MAX_RACK_MGR_CMD_ENTRIES = 100
 RACK_MANAGER_ALERT_TABLE = "RACK_MANAGER_ALERT"
 RACK_MANAGER_DATA_TABLE = "RACK_MANAGER_DATA"
 
@@ -1124,7 +1127,10 @@ class CriticalEventChecker(logger.Logger):
         result = tbl.get(SYSTEM_LEAK_STATUS_KEY)
         if result and result[0]:
             d = fvs_to_dict(result[1])
-            if d.get(FIELD_TEST_LEAK) != "Enabled" and d.get(FIELD_DEVICE_LEAK_STATUS) == SystemLeakStatus.CRITICAL:
+            # Compare upper-case: a producer may report "Critical"; the ingest handlers
+            # normalise the same way.
+            leak_status = str(d.get(FIELD_DEVICE_LEAK_STATUS, "")).upper()
+            if d.get(FIELD_TEST_LEAK) != "Enabled" and leak_status == SystemLeakStatus.CRITICAL:
                 return True
         return False
 
@@ -1136,7 +1142,7 @@ class CriticalEventChecker(logger.Logger):
             if result and result[0]:
                 d = fvs_to_dict(result[1])
                 # severity field for temperature/flow/pressure; leak field for rack-level leak
-                severity = d.get(FIELD_SEVERITY) or d.get(FIELD_LEAK, ALERT_SEVERITY_NORMAL)
+                severity = str(d.get(FIELD_SEVERITY) or d.get(FIELD_LEAK, ALERT_SEVERITY_NORMAL)).upper()
                 if severity == ALERT_SEVERITY_CRITICAL:
                     return True
         return False
@@ -1149,7 +1155,7 @@ class CriticalEventChecker(logger.Logger):
             result = tbl.get(alert_key)
             if result and result[0]:
                 d = fvs_to_dict(result[1])
-                active.add(d.get(FIELD_SEVERITY) or d.get(FIELD_LEAK, ALERT_SEVERITY_NORMAL))
+                active.add(str(d.get(FIELD_SEVERITY) or d.get(FIELD_LEAK, ALERT_SEVERITY_NORMAL)).upper())
         for severity in LEAK_SEVERITIES_HIGH_TO_LOW:
             if severity in active:
                 return severity
@@ -1204,7 +1210,7 @@ class CriticalEventChecker(logger.Logger):
         if result and result[0]:
             d = fvs_to_dict(result[1])
             # A test aggregate is never used for power-on gating.
-            return "" if d.get(FIELD_TEST_LEAK) == "Enabled" else d.get(FIELD_DEVICE_LEAK_STATUS, "")
+            return "" if d.get(FIELD_TEST_LEAK) == "Enabled" else str(d.get(FIELD_DEVICE_LEAK_STATUS, "")).upper()
         return ""
 
 
@@ -1499,6 +1505,11 @@ class BmcEventHandler(EventLogger):
 
         self.state_db = daemon_base.db_connect("STATE_DB")
         self.config_db = daemon_base.db_connect("CONFIG_DB")
+
+        # Terminal (DONE/FAILED) RACK_MANAGER_COMMAND keys, oldest first. Written by
+        # the event thread and the action thread, hence the lock.
+        self._terminal_cmd_keys = collections.OrderedDict()
+        self._terminal_cmd_lock = threading.Lock()
 
         # Act on RACK_MANAGER_ALERT severity changes only.
         # Rack Manager (redfish docker) may republish identical rows each cycle.
@@ -1849,6 +1860,44 @@ class BmcEventHandler(EventLogger):
             (FIELD_LAST_CHANGE_TIMESTAMP, get_current_timestamp()),
         ])
         tbl.set(cmd_id, fvs)
+        if status in (CMD_STATUS_DONE, CMD_STATUS_FAILED):
+            self._track_terminal_cmd(cmd_id)
+
+    def _track_terminal_cmd(self, cmd_id):
+        """Record a terminal row and delete the oldest ones beyond MAX_RACK_MGR_CMD_ENTRIES.
+        Every terminal write comes through _set_cmd_status, so refused and failed
+        commands are bounded too. O(1): the table is not scanned."""
+        with self._terminal_cmd_lock:
+            self._terminal_cmd_keys.pop(cmd_id, None)
+            self._terminal_cmd_keys[cmd_id] = None
+            evicted = []
+            while len(self._terminal_cmd_keys) > MAX_RACK_MGR_CMD_ENTRIES:
+                evicted.append(self._terminal_cmd_keys.popitem(last=False)[0])
+        if evicted:
+            tbl = swsscommon.Table(self.state_db, RACK_MANAGER_COMMAND_TABLE)
+            for oldest in evicted:
+                tbl._del(oldest)
+
+    def seed_terminal_cmd_keys(self):
+        """Startup: the in-memory order is empty after a restart. Rebuild it from the
+        table (oldest LAST_CHANGE_TIMESTAMP first) and trim to the cap. Run after the
+        stale IN_PROGRESS sweep and before the event thread starts."""
+        tbl = swsscommon.Table(self.state_db, RACK_MANAGER_COMMAND_TABLE)
+        terminal = []
+        for key in tbl.getKeys():
+            result = tbl.get(key)
+            if not (result and result[0]):
+                continue
+            entry = fvs_to_dict(result[1])
+            if entry.get(FIELD_STATUS) in (CMD_STATUS_DONE, CMD_STATUS_FAILED):
+                terminal.append((entry.get(FIELD_LAST_CHANGE_TIMESTAMP, ""), key))
+        terminal.sort()
+        excess = max(0, len(terminal) - MAX_RACK_MGR_CMD_ENTRIES)
+        for _, key in terminal[:excess]:
+            tbl._del(key)
+        with self._terminal_cmd_lock:
+            self._terminal_cmd_keys = collections.OrderedDict(
+                (key, None) for _, key in terminal[excess:])
 
 
 # ============================================================
@@ -2305,6 +2354,7 @@ class BmcctldDaemon(daemon_base.DaemonBase):
         self.controller.init_host_state()
         self.event_handler.seed_chassis_module_admin_status()
         self._sweep_stale_rm_rows()
+        self.event_handler.seed_terminal_cmd_keys()
 
         # Start the event thread — it handles CLI admin up/down commands
         # (CHASSIS_MODULE admin_status) regardless of cooling type.
