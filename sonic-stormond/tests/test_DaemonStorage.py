@@ -55,6 +55,8 @@ fsio_dict = {"total_fsio_reads": "", "total_fsio_writes": "", "latest_fsio_reads
 fsio_json_dict = { 'sda' : {"total_fsio_reads": "10500", "total_fsio_writes": "21000", "latest_fsio_reads": "1000", "latest_fsio_writes": "2000"}}
 bad_fsio_json_dict = { 'sda' : {"total_fsio_reads": None, "total_fsio_writes": "21000", "latest_fsio_reads": "1000", "latest_fsio_writes": "2000"}}
 fsio_statedb_dict = { 'sda' : {"total_fsio_reads": "10500", "total_fsio_writes": "21000", "latest_fsio_reads": "200", "latest_fsio_writes": "400"}}
+idle_disk_fsio_json_dict = {'sda': {"total_fsio_reads": "500", "total_fsio_writes": "600",
+                                    "latest_fsio_reads": "50", "latest_fsio_writes": "60"}}
 
 dynamic_dict = {'firmware': 'ILLBBK', 'health': '40', 'temperature': '5000', 'latest_fsio_reads': '150', 'latest_fsio_writes': '270', 'disk_io_reads': '1000', 'disk_io_writes': '2000', 'reserved_blocks': '3'}
 
@@ -496,6 +498,49 @@ class TestDaemonStorage(object):
         assert stored["latest_fsio_writes"] == "20689390"
         # A warning is emitted to flag the counter read failure.
         stormon_daemon.log.log_warning.assert_called_once()
+
+
+    @patch('os.path.exists', MagicMock(return_value=True))
+    @patch('json.load', MagicMock(return_value=idle_disk_fsio_json_dict))
+    @patch('sonic_py_common.daemon_base.db_connect', MagicMock())
+    def test_get_dynamic_fields_fsio_counters_unavailable_after_cold_boot(self):
+        # After a cold boot STATE_DB has no FSIO fields yet, so the FSIO JSON file is
+        # the baseline. An idle disk reads 0 FSIO reads and writes at the first poll:
+        # the lifetime totals of the file must be kept in STATE_DB and in the file
+        # written at the next sync, not reset to 0.
+        with patch('builtins.open', new_callable=mock_open, read_data='{}'):
+            stormon_daemon = stormond.DaemonStorage(log_identifier)
+
+        assert stormon_daemon.use_fsio_json_baseline == True
+        assert stormon_daemon.use_statedb_baseline == False
+
+        mock_storage_device_object = MagicMock()
+        mock_storage_device_object.get_fs_io_reads.return_value = 0
+        mock_storage_device_object.get_fs_io_writes.return_value = 0
+        stormon_daemon.storage.devices = {'sda' : mock_storage_device_object}
+
+        # STATE_DB holds only what the daemon publishes after the boot
+        def statedb_hget(key, field):
+            row = stormon_daemon.device_table.get(key.split('|')[1])
+            return None if row is None else row.get(field)
+        stormon_daemon.state_db.hget = MagicMock(side_effect=statedb_hget)
+
+        stormon_daemon.get_dynamic_fields_update_state_db()
+
+        stored = stormon_daemon.device_table.get('sda')
+        assert stored["total_fsio_reads"] == "500"
+        assert stored["total_fsio_writes"] == "600"
+        # The procfs counters restarted at the boot: the latest values of the
+        # previous boot in the file are not this boot's.
+        assert stored["latest_fsio_reads"] == "0"
+        assert stored["latest_fsio_writes"] == "0"
+
+        with patch('builtins.open', new_callable=mock_open), patch('json.dump') as mock_dump:
+            assert stormon_daemon.sync_fsio_rw_json() == True
+
+        synced = mock_dump.call_args[0][0]['sda']
+        assert synced["total_fsio_reads"] == "500"
+        assert synced["total_fsio_writes"] == "600"
 
 
     @patch('sonic_py_common.daemon_base.db_connect', MagicMock())

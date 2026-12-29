@@ -381,6 +381,31 @@ impl Reconciler {
             ),
         )
     }
+
+    /// One disk's last known-good counters before any are published for it,
+    /// as after a cold boot: the baseline's lifetime totals, with its latest
+    /// counters only when they are from this boot -- a new boot restarted
+    /// them at 0.  No baseline is all zeros.
+    pub fn last_known(&self, disk: &str) -> Counters {
+        let (baseline, same_boot) = match self.disk_baseline(disk) {
+            Baseline::Init | Baseline::Mixed => return Counters::default(),
+            Baseline::Json => (self.json.get(disk), self.json_same_boot.contains(disk)),
+            Baseline::StateDb => (self.statedb.get(disk), true),
+        };
+        let b = baseline.copied().unwrap_or_default();
+        let (latest_reads, latest_writes) = if same_boot {
+            (b.latest_reads, b.latest_writes)
+        } else {
+            (0, 0)
+        };
+        let (total_reads, total_writes) = self.totals(disk, latest_reads, latest_writes);
+        Counters {
+            latest_reads,
+            latest_writes,
+            total_reads,
+            total_writes,
+        }
+    }
 }
 
 #[cfg(test)]

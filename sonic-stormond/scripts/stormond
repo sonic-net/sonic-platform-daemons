@@ -259,7 +259,16 @@ class DaemonStorage(daemon_base.DaemonBase):
     # monotonic) when the live /proc/diskstats counters cannot be read.
     def _get_last_fsio_statedb_value(self, device, field):
         value = self.state_db.hget('{}|{}'.format(STORAGE_DEVICE_TABLE, device), field)
-        return "0" if value is None else value
+        if value is not None:
+            return value
+
+        # STATE_DB has no value yet, as at the first poll after a cold boot. If the
+        # FSIO JSON file is the baseline, its totals are the last known-good ones;
+        # the latest procfs counters restarted at 0 with the boot.
+        if self.use_fsio_json_baseline and field in ("total_fsio_reads", "total_fsio_writes"):
+            return str(int(self.fsio_rw_json[device][field]))
+
+        return "0"
 
 
     def _reconcile_fsio_rw_values(self, fsio_dict, device):
@@ -364,7 +373,8 @@ class DaemonStorage(daemon_base.DaemonBase):
                 # read-only). For an actively used storage disk these cumulative
                 # counters are effectively never 0 during normal operation, so both
                 # being 0 is treated as a counter read failure. In that scenario we
-                # retain the last known-good latest and total values from STATE_DB so
+                # retain the last known-good latest and total values from STATE_DB (or,
+                # before STATE_DB has any, the totals of the FSIO JSON file baseline) so
                 # the cumulative totals stay monotonic, while surfacing 0 in the log to
                 # signal the counter read failure.
                 if latest_fsio_reads == 0 and latest_fsio_writes == 0:
