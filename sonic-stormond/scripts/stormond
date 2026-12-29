@@ -135,7 +135,11 @@ class DaemonStorage(daemon_base.DaemonBase):
             
         try:
             config_info = dict(self.config_db.hgetall('STORMOND_CONFIG|INTERVALS'))
-            self.timeout = int(config_info.get('daemon_polling_interval', STORMOND_PERIODIC_STATEDB_SYNC_SECS))
+            timeout = int(config_info.get('daemon_polling_interval', STORMOND_PERIODIC_STATEDB_SYNC_SECS))
+            # A polling interval of 0 or less would make run() poll without a pause
+            if timeout <= 0:
+                raise ValueError("daemon_polling_interval must be greater than zero")
+            self.timeout = timeout
             self.fsstats_sync_interval = int(config_info.get('fsstats_sync_interval', STORMOND_SYNC_TO_DISK_SECS))
 
             self.log.log_notice("Polling Interval set to {} seconds".format(self.timeout))

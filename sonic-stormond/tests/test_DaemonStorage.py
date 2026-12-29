@@ -647,6 +647,34 @@ class TestDaemonStorage(object):
             assert stormon_daemon.get_dynamic_fields_update_state_db.call_count == 1
             assert rc == False
 
+    @pytest.mark.parametrize('polling_interval', ['0', '-1'])
+    @patch('sonic_py_common.daemon_base.db_connect')
+    def test_run_refuses_polling_interval_not_greater_than_zero(self, mock_db_connect, polling_interval):
+        mock_config_db = MagicMock()
+        mock_db_connect.return_value = mock_config_db
+
+        stormon_daemon = stormond.DaemonStorage(log_identifier)
+        stormon_daemon.get_dynamic_fields_update_state_db = MagicMock()
+        stormon_daemon.stop_event.wait = MagicMock(return_value=True)
+        stormon_daemon.log.log_error = MagicMock()
+        stormon_daemon.log.log_notice = MagicMock()
+
+        # Intervals in use from an earlier valid CONFIG_DB read
+        stormon_daemon.timeout = 300
+        stormon_daemon.fsstats_sync_interval = 600
+        mock_config_db.hgetall = MagicMock(return_value={'daemon_polling_interval': polling_interval,
+                                                         'fsstats_sync_interval': '120'})
+
+        assert stormon_daemon.run() == False
+
+        # The loop still pauses for the polling interval in use
+        stormon_daemon.stop_event.wait.assert_called_once_with(300)
+        assert stormon_daemon.timeout == 300
+        assert stormon_daemon.fsstats_sync_interval == 600
+        stormon_daemon.log.log_error.assert_called_once_with(
+            "Failed to retrieve CONFIG_DB intervals: daemon_polling_interval must be greater than zero")
+        stormon_daemon.log.log_notice.assert_called_once_with("Intervals in use: polling=300, fsstats_sync=600")
+
     @patch('sonic_py_common.daemon_base.db_connect', MagicMock())
     def test_run_sync_fsio_rw_json_failed(self):
         stormon_daemon = stormond.DaemonStorage(log_identifier)
