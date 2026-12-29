@@ -34,6 +34,7 @@ except ImportError as e:
 
 # Constants
 SYSLOG_IDENTIFIER_CMIS = "CmisManagerTask"
+_UNSET = object()
 
 # Global logger instance
 helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER_CMIS, enable_runtime_config=True)
@@ -51,6 +52,8 @@ class CmisManagerTask(threading.Thread):
         *DEFAULT_PORT_TBL_MAP,
         {'STATE_DB': TRANSCEIVER_STATUS_SW_TABLE, 'FILTER': ['status']},
     ]
+    CMIS_XCVR_PROBE_MAX_RETRIES = 5
+    CMIS_XCVR_PROBE_RETRY_INTERVAL_SECS = 1
 
     def __init__(self, namespaces, port_mapping, port_obj_dict, main_thread_stop_event, skip_cmis_mgr=False):
         threading.Thread.__init__(self)
@@ -580,7 +583,7 @@ class CmisManagerTask(threading.Thread):
 
         return False
 
-    def is_cmis_application_update_required(self, api, app_new, host_lanes_mask):
+    def is_cmis_application_update_required(self, api, app_new, host_lanes_mask, is_flat_memory=_UNSET):
         """
         Check if the CMIS application update is required
 
@@ -592,15 +595,21 @@ class CmisManagerTask(threading.Thread):
             host_lanes_mask:
                 Integer, a bitmask of the lanes on the host side
                 e.g. 0x5 for lane 0 and lane 2.
+            is_flat_memory:
+                Optional pre-fetched api.is_flat_memory() result for the current pass.
 
         Returns:
-            Boolean, true if application update is required otherwise false
+            Boolean, true if application update is required, false if not required or
+            inputs are invalid, or None if flat-memory status cannot be determined.
         """
-        if api.is_flat_memory() or app_new <= 0 or host_lanes_mask <= 0:
-            self.log_error("Invalid input while checking CMIS update required - is_flat_memory {}"
+        flat_memory = api.is_flat_memory() if is_flat_memory is _UNSET else is_flat_memory
+        if flat_memory is True or app_new <= 0 or host_lanes_mask <= 0:
+            self.log_error("Invalid input while checking CMIS update required - is_flat_memory {} "
                             "app_new {} host_lanes_mask {}!".format(
-                            api.is_flat_memory(), app_new, host_lanes_mask))
+                            flat_memory, app_new, host_lanes_mask))
             return False
+        if flat_memory is None:
+            return None
 
         app_old = 0
         for lane in range(self.CMIS_MAX_HOST_LANES):
@@ -691,6 +700,26 @@ class CmisManagerTask(threading.Thread):
             return True
         return False
 
+    def _reset_xcvr_probe_retry(self, lport):
+        self.port_dict[lport].pop('xcvr_probe_retries', None)
+        self.port_dict[lport].pop('xcvr_probe_next_retry', None)
+
+    def _handle_transient_probe_failure(self, lport, reason, fallback_state):
+        port_info = self.port_dict[lport]
+        retries = port_info.get('xcvr_probe_retries', 0)
+        if retries < self.CMIS_XCVR_PROBE_MAX_RETRIES:
+            port_info['xcvr_probe_retries'] = retries + 1
+            port_info['xcvr_probe_next_retry'] = (
+                time.monotonic() + self.CMIS_XCVR_PROBE_RETRY_INTERVAL_SECS
+            )
+            self.log_notice("{}: {} (retry {}/{})".format(
+                lport, reason, retries + 1, self.CMIS_XCVR_PROBE_MAX_RETRIES))
+            return
+        self.log_error("{}: {} after {} retries, marking {}".format(
+            lport, reason, self.CMIS_XCVR_PROBE_MAX_RETRIES, fallback_state))
+        self._reset_xcvr_probe_retry(lport)
+        self.update_port_transceiver_status_table_sw_cmis_state(lport, fallback_state)
+
     def force_cmis_reinit(self, lport, retries=0):
         """
         Try to force the restart of CMIS state machine
@@ -698,6 +727,7 @@ class CmisManagerTask(threading.Thread):
         self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_INSERTED)
         self.port_dict[lport]['cmis_retries'] = retries
         self.port_dict[lport]['cmis_expired'] = None # No expiration
+        self._reset_xcvr_probe_retry(lport)
 
     def check_module_state(self, api, states):
         """
@@ -1016,8 +1046,20 @@ class CmisManagerTask(threading.Thread):
         appl = port_info.get('appl', 0)
         is_fast_reboot = self.is_fast_reboot_enabled_for_lport(lport)
 
-        self.port_dict[lport]['appl'] = common.get_cmis_application_desired(api, host_lane_count, speed)
+        appl_dict = api.get_application_advertisement()
+        self.port_dict[lport]['appl'] = common.get_cmis_application_desired(
+            api, host_lane_count, speed, appl_dict=appl_dict
+        )
         if self.port_dict[lport]['appl'] is None:
+            retries = port_info.get('cmis_retries', 0)
+            if retries < self.CMIS_MAX_RETRIES and not appl_dict:
+                self.log_notice("{}: empty application advertisement, retrying CMIS init (retry {}/{})".format(
+                    lport, retries + 1, self.CMIS_MAX_RETRIES))
+                self.force_cmis_reinit(lport, retries + 1)
+                self.port_dict[lport]['xcvr_probe_next_retry'] = (
+                    time.monotonic() + self.CMIS_XCVR_PROBE_RETRY_INTERVAL_SECS
+                )
+                return False
             self.log_error("{}: no suitable app for the port appl {} host_lane_count {} "
                             "host_speed {}".format(lport, appl, host_lane_count, speed))
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)
@@ -1141,7 +1183,15 @@ class CmisManagerTask(threading.Thread):
                 else:
                     self.log_notice("{} Successfully configured Tx power = {}".format(lport, tx_power))
 
-        need_update = self.is_cmis_application_update_required(api, appl, host_lanes_mask)
+        need_update = self.is_cmis_application_update_required(
+            api, appl, host_lanes_mask,
+            is_flat_memory=port_info.get('is_flat_memory', _UNSET),
+        )
+        if need_update is None:
+            self._handle_transient_probe_failure(
+                lport, "unable to determine flat memory", CMIS_STATE_FAILED)
+            return False
+        self._reset_xcvr_probe_retry(lport)
 
         # For ZR module, Datapath needs to be re-initialized on new channel selection
         if api.is_coherent_module():
@@ -1436,6 +1486,7 @@ class CmisManagerTask(threading.Thread):
             if state != CMIS_STATE_READY:
                 self.port_dict[lport]['appl'] = 0
                 self.port_dict[lport]['host_lanes_mask'] = 0
+            self._reset_xcvr_probe_retry(lport)
             return
 
         # Handle the case when Xcvrd was NOT running when 'host_tx_ready' or 'admin_status'
@@ -1464,26 +1515,41 @@ class CmisManagerTask(threading.Thread):
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
             return
 
+        next_retry = self.port_dict[lport].get('xcvr_probe_next_retry')
+        if next_retry is not None and time.monotonic() < next_retry:
+            return
+
         try:
             # Skip if XcvrApi is not supported
             api = sfp.get_xcvr_api()
             if api is None:
-                self.log_error("{}: skipping CMIS state machine since no xcvr api!!!".format(lport))
-                self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
-                return
-
-            # Skip if it's not a paged memory device
-            if api.is_flat_memory():
-                self.log_notice("{}: skipping CMIS state machine for flat memory xcvr".format(lport))
-                self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
+                self._handle_transient_probe_failure(
+                    lport, "no xcvr api", CMIS_STATE_READY)
                 return
 
             # Skip if it's not a CMIS module
             type = api.get_module_type_abbreviation()
-            if (type is None) or (type not in self.CMIS_MODULE_TYPES):
+            if type is None:
+                self._handle_transient_probe_failure(
+                    lport, "unable to read module type", CMIS_STATE_FAILED)
+                return
+            if type not in self.CMIS_MODULE_TYPES:
                 self.log_notice("{}: skipping CMIS state machine for non-CMIS module with type {}".format(lport, type))
                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
                 return
+
+            # Skip if it's not a paged memory device
+            flat_memory = api.is_flat_memory()
+            if flat_memory is None:
+                self._handle_transient_probe_failure(
+                    lport, "unable to determine flat memory", CMIS_STATE_FAILED)
+                return
+            if flat_memory:
+                self.log_notice("{}: skipping CMIS state machine for flat memory xcvr".format(lport))
+                self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
+                return
+
+            self._reset_xcvr_probe_retry(lport)
 
             if api.is_coherent_module():
                 if 'tx_power' not in self.port_dict[lport]:
@@ -1498,6 +1564,7 @@ class CmisManagerTask(threading.Thread):
             self.port_dict[lport]['host_lane_count'] = host_lane_count
             self.port_dict[lport]['api'] = api
             self.port_dict[lport]['sfp'] = sfp
+            self.port_dict[lport]['is_flat_memory'] = flat_memory
         except AttributeError:
             # Skip if these essential routines are not available
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
@@ -1508,7 +1575,11 @@ class CmisManagerTask(threading.Thread):
             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_FAILED)
             return
 
-        self.process_cmis_state_machine(lport)
+        try:
+            self.process_cmis_state_machine(lport)
+        finally:
+            if lport in self.port_dict:
+                self.port_dict[lport].pop('is_flat_memory', None)
 
     def task_worker(self):
         # APPL_DB for CONFIG updates, and STATE_DB for insertion/removal

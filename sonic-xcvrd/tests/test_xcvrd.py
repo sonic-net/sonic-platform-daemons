@@ -7366,6 +7366,10 @@ class TestXcvrdScript(object):
         mock_api.is_flat_memory = MagicMock(return_value=False)
         assert not xcvrd_util.is_transceiver_flat_memory(1)
 
+        # Test case where is_flat_memory returns None (transient EEPROM read failure)
+        mock_api.is_flat_memory = MagicMock(return_value=None)
+        assert xcvrd_util.is_transceiver_flat_memory(1) is True
+
         # Test case where get_xcvr_api raises KeyError
         xcvrd_util.sfp_obj_dict = {}
         assert xcvrd_util.is_transceiver_flat_memory(1)
