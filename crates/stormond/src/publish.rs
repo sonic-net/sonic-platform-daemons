@@ -71,7 +71,8 @@ pub(crate) fn publish_dynamic(
         };
 
         // A counter that could not be read keeps the last known-good values,
-        // republished from STATE_DB ("0" where there are none), as
+        // republished from STATE_DB (from the baseline where there are none,
+        // as at the first poll after a cold boot; "0" without one), as
         // `stormond:DaemonStorage.get_dynamic_fields_update_state_db` does
         // through `stormond:DaemonStorage._get_last_fsio_statedb_value`.
         //
@@ -110,16 +111,17 @@ pub(crate) fn publish_dynamic(
                             continue;
                         }
                     };
-                    let last = |field: &str| {
+                    let known = reconciler.last_known(&d.name);
+                    let last = |field: &str, fallback: i64| {
                         row.iter()
                             .find(|(k, _)| k == field)
-                            .map_or_else(|| "0".to_string(), |(_, v)| v.clone())
+                            .map_or_else(|| fallback.to_string(), |(_, v)| v.clone())
                     };
                     [
-                        last("latest_fsio_reads"),
-                        last("latest_fsio_writes"),
-                        last("total_fsio_reads"),
-                        last("total_fsio_writes"),
+                        last("latest_fsio_reads", known.latest_reads),
+                        last("latest_fsio_writes", known.latest_writes),
+                        last("total_fsio_reads", known.total_reads),
+                        last("total_fsio_writes", known.total_writes),
                     ]
                 }
             };

@@ -880,8 +880,8 @@ mod tests {
         );
     }
 
-    /// With nothing published yet there is no last good value, and Python's
-    /// `_get_last_fsio_statedb_value` answers "0".
+    /// With nothing published yet and no baseline there is no last good
+    /// value, and Python's `_get_last_fsio_statedb_value` answers "0".
     #[test]
     fn a_failed_counter_read_with_nothing_before_it_publishes_zero() {
         let t = MockTable::new();
@@ -891,6 +891,27 @@ mod tests {
         publish_dynamic(&[d], &Reconciler::default(), &t);
         assert_eq!(t.field("sda", "latest_fsio_reads").as_deref(), Some("0"));
         assert_eq!(t.field("sda", "total_fsio_writes").as_deref(), Some("0"));
+    }
+
+    /// After a cold boot nothing is published yet, but the file baseline holds
+    /// the lifetime totals: an idle disk (both counters at 0) keeps them, as
+    /// Python's `_get_last_fsio_statedb_value` does, while its latest counters
+    /// restarted at 0 with the boot.
+    #[test]
+    fn a_failed_counter_read_after_a_cold_boot_keeps_the_file_totals() {
+        let doc = r#"{"sda": {"latest_fsio_reads": "50", "latest_fsio_writes": "60",
+            "total_fsio_reads": "500", "total_fsio_writes": "600"}}"#;
+        let t = MockTable::new();
+        let r = Reconciler::load(&["sda".to_string()], Some(doc), &t);
+        assert_eq!(r.baseline(), fsio::Baseline::Json);
+        let mut d = disk("sda");
+        d.fs_io_reads = Some(0);
+        d.fs_io_writes = Some(0);
+        publish_dynamic(&[d], &r, &t);
+        assert_eq!(t.field("sda", "latest_fsio_reads").as_deref(), Some("0"));
+        assert_eq!(t.field("sda", "latest_fsio_writes").as_deref(), Some("0"));
+        assert_eq!(t.field("sda", "total_fsio_reads").as_deref(), Some("500"));
+        assert_eq!(t.field("sda", "total_fsio_writes").as_deref(), Some("600"));
     }
 
     /// One counter at 0 is an idle direction, not a failed read.
