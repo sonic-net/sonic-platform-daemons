@@ -421,6 +421,8 @@ def is_syncd_warm_restore_complete(namespace=''):
 # CMIS Helper Functions ========================================================
 #
 
+_UNSET = object()
+
 def is_cmis_api(api):
     """Check if the API is a CMIS API"""
     return isinstance(api, CmisApi)
@@ -460,7 +462,7 @@ def get_interface_speed(ifname):
 
     return speed
 
-def get_cmis_application_desired(api, host_lane_count, speed):
+def get_cmis_application_desired(api, host_lane_count, speed, appl_dict=_UNSET):
     """
     Get the CMIS application code that matches the specified host side configurations
 
@@ -471,6 +473,9 @@ def get_cmis_application_desired(api, host_lane_count, speed):
             Number of lanes on the host side
         speed:
             Integer, the port speed of the host interface
+        appl_dict:
+            Optional pre-fetched application advertisement dict. When omitted,
+            fetched via api.get_application_advertisement().
 
     Returns:
         Integer, the transceiver-specific application code
@@ -482,7 +487,11 @@ def get_cmis_application_desired(api, host_lane_count, speed):
     if not is_cmis_api(api):
         return None
 
-    appl_dict = api.get_application_advertisement()
+    if appl_dict is _UNSET:
+        appl_dict = api.get_application_advertisement()
+    if not appl_dict:
+        return None
+
     for index, app_info in appl_dict.items():
         if (app_info.get('host_lane_count') == host_lane_count and
         get_interface_speed(app_info.get('host_electrical_interface_id')) == speed):
