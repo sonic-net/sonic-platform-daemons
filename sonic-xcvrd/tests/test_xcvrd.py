@@ -1895,6 +1895,38 @@ class TestXcvrdScript(object):
             result = media_settings_parser.get_media_settings_value(port, key)
             assert result == expected
 
+    @pytest.mark.parametrize("media_settings_dict, key, invalid_pattern, expected", [
+        # Invalid vendor/media key is skipped, the next key still matches
+        ({'GLOBAL_MEDIA_SETTINGS': {'1-32': {'QSFP28**': {'main': {'lane0': '0x1'}},
+                                             'QSFP28-.*': {'main': {'lane0': '0x2'}}}}},
+         {'vendor_key': 'VENDOR-1234', 'media_key': 'QSFP28-40GBASE-CR4-1M',
+          'lane_speed_key': 'MISSING', 'medium_lane_speed_key': 'COPPER50'},
+         'QSFP28**', {'main': {'lane0': '0x2'}}),
+        # Invalid key falls back to an exact string match
+        ({'PORT_MEDIA_SETTINGS': {'7': {'QSFP+*': {'main': {'lane0': '0x3'}}}}},
+         {'vendor_key': 'VENDOR-1234', 'media_key': 'QSFP+*',
+          'lane_speed_key': 'MISSING', 'medium_lane_speed_key': 'COPPER50'},
+         'QSFP+*', {'main': {'lane0': '0x3'}}),
+        # Invalid key does not stop the medium lane speed key lookup
+        ({'GLOBAL_MEDIA_SETTINGS': {'1-32': {'COPPER**': {'main': {'lane0': '0x4'}},
+                                             'COPPER[0-9]+': {'main': {'lane0': '0x5'}}}}},
+         {'vendor_key': 'VENDOR-1234', 'media_key': 'MISSING',
+          'lane_speed_key': 'MISSING', 'medium_lane_speed_key': 'COPPER50'},
+         'COPPER**', {'main': {'lane0': '0x5'}}),
+        # Invalid lane speed key is skipped, the next lane speed key still matches
+        ({'PORT_MEDIA_SETTINGS': {'7': {'QSFP28-.*': {'speed:**': {'main': {'lane0': '0x6'}},
+                                                      'speed:25G': {'main': {'lane0': '0x7'}}}}}},
+         {'vendor_key': 'VENDOR-1234', 'media_key': 'QSFP28-100GBASE-SR4',
+          'lane_speed_key': 'speed:25G', 'medium_lane_speed_key': 'OPTICAL25'},
+         '**', {'main': {'lane0': '0x7'}}),
+    ])
+    def test_get_media_settings_value_invalid_regex_key(self, media_settings_dict, key, invalid_pattern, expected):
+        with patch('xcvrd.xcvrd_utilities.media_settings_parser.g_dict', media_settings_dict), \
+                patch.object(media_settings_parser.helper_logger, 'log_warning') as mock_log_warning:
+            result = media_settings_parser.get_media_settings_value(7, key)
+        assert result == expected
+        assert any(invalid_pattern in call.args[0] for call in mock_log_warning.call_args_list)
+
     @patch('xcvrd.xcvrd_utilities.common.platform_chassis')
     @pytest.mark.parametrize('failure', ['missing_device', 'missing_api', 'unsupported'])
     def test_is_copper_exception(self, mock_chassis, failure):

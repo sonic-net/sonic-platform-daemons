@@ -36,6 +36,30 @@ helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER, enable_runtime_config=Tru
 
 g_dict = {}
 
+
+def _match_media_settings_key(pattern, targets, fullmatch=False):
+    """
+    Match a key from media_settings.json against target strings using regex,
+    or exact string comparison if the key is not a valid regex pattern
+
+    Args:
+        pattern: Key from media_settings.json (can be regex pattern)
+        targets: List of strings to match (e.g. vendor key, vendor name, media key)
+        fullmatch: True to match the entire target string (re.fullmatch),
+                   False to match from the beginning of the target string (re.match)
+
+    Returns:
+        True if match found, False otherwise
+    """
+    match_func = re.fullmatch if fullmatch else re.match
+    try:
+        return any(match_func(pattern, target) for target in targets)
+    except re.error as e:
+        helper_logger.log_warning("Invalid regex pattern '{}' in media_settings.json: {}, "
+                                  "falling back to exact string match".format(pattern, e))
+        return pattern in targets
+
+
 # Parser base and implementations for modular media settings handling
 class MediaSettingsParserBase(ABC):
     @abstractmethod
@@ -53,12 +77,12 @@ class MediaSettingsParserBase(ABC):
     def get_media_settings(key, media_dict):
         """Look up media settings by vendor key, media key, or medium lane speed key."""
         for dict_key in media_dict.keys():
-            if (re.match(dict_key, key[VENDOR_KEY]) or \
-                re.match(dict_key, key[VENDOR_KEY].split('-')[0]) or \
-                re.match(dict_key, key[MEDIA_KEY])):
+            if _match_media_settings_key(dict_key, [key[VENDOR_KEY],
+                                                    key[VENDOR_KEY].split('-')[0],
+                                                    key[MEDIA_KEY]]):
                 return get_media_settings_for_speed(media_dict[dict_key], key[LANE_SPEED_KEY])
         for dict_key in media_dict.keys():
-            if re.match(dict_key, key[MEDIUM_LANE_SPEED_KEY]):
+            if _match_media_settings_key(dict_key, [key[MEDIUM_LANE_SPEED_KEY]]):
                 return get_media_settings_for_speed(media_dict[dict_key], key[LANE_SPEED_KEY])
         return None
 
@@ -446,7 +470,7 @@ def get_media_settings_for_speed(settings_dict, lane_speed_key):
     lane_speed_str = lane_speed_key[len(LANE_SPEED_KEY_PREFIX):]
     for candidate_lane_speed_key, value_dict in settings_dict.items():
         lane_speed_pattern = candidate_lane_speed_key[len(LANE_SPEED_KEY_PREFIX):]
-        if re.fullmatch(lane_speed_pattern, lane_speed_str):
+        if _match_media_settings_key(lane_speed_pattern, [lane_speed_str], fullmatch=True):
             return value_dict
     # If no match found, return default settings if present (defined as LANE_SPEED_DEFAULT_KEY)
     return settings_dict.get(LANE_SPEED_DEFAULT_KEY, {})
